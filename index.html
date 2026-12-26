@@ -1258,7 +1258,10 @@ let activeProfile = null,
 const paths = ["inventory", "bills", "purchases", "returns", "billReturns", "racks", "audits", "customers", "ledger", "auditTrail", "distReturns", "custPayments", "voids", "h1Register"];
 const isManager = u => u?.role === "owner";
 const managerOnly = new Set("purch returns audit profit gst ledger predict distret reports users backup changelog bankSync csvImport csvPurchImport".split(" "));
-const maySee = (u, p) => isManager(u) || !managerOnly.has(p) && (u?.pages || []).includes(p);
+// Staff share the Purchases menu, but only get the file review screen.
+const canImportPurchases = u => isManager(u) || (u?.role === "staff" && !!u.id && !u.disabled);
+const maySee = (u, p) => p === "purch" ? canImportPurchases(u) :
+  isManager(u) || !managerOnly.has(p) && (u?.pages || []).includes(p);
 function requireOutlet() {
   const u = activeProfile,
     k = getCurrentOutlet();
@@ -1423,6 +1426,7 @@ function saveChanges(changes) {
       next[path] = patchRows(root[path], before, after, key);
       if (path === "inventory") checkStockRows(root.inventory || {}, next.inventory);
       if (path === "purchases") {
+        check(isManager(activeProfile), "Only the owner may change saved purchases.");
         // Validate changed records against the transaction snapshot, including concurrent inserts.
         const history = list(next.purchases);
         for (const p of history) {
@@ -1450,6 +1454,7 @@ async function dbWrite(fullPath, value) {
     const id = "aud" + randomKey(),
       stamp = Date.now(),
       path = fullPath.split("/").slice(2).join("/");
+    if (path.split("/")[0] === "purchases") check(isManager(activeProfile), "Only the owner may change saved purchases.");
     await db.ref("outlets/" + key).update({
       [path]: val,
       ["auditTrail/" + id]: auditItem(id, path.split("/")[0].toUpperCase() + "_EDIT", "Updated " + path.split("/")[0], stamp)
@@ -1651,9 +1656,23 @@ function updateBatch(map, item, delta) {
     stock: amount
   };
 }
-async function postPurchase(rev) {
+async function postPurchase(rev, originalFile = null) {
   try {
-    check(isManager(activeProfile), "Owner required.");
+    const profile = activeProfile;
+    check(canImportPurchases(profile), "Sign in to add a purchase.");
+    if (!isManager(profile)) {
+      const outlet = requireOutlet();
+      check(originalFile && staffBillKind(originalFile) === rev?.kind && ["csv","photo"].includes(rev.kind) &&
+        !rev.cloud && rev.srcType === "distributor-" + rev.kind && rev.srcFile === originalFile.name &&
+        rev.verified === true && rev.importId && rev.digest, "Review a CSV or photo bill before confirming.");
+      const digest = await distDigest(originalFile);
+      const index = Number(rev.importId.slice(digest.length + 1));
+      check(activeProfile === profile && requireOutlet() === outlet && rev.digest === digest &&
+        Number.isSafeInteger(index) && index >= 0 && index < rev.importCount &&
+        rev.importId === digest + "-" + index, "Reopen the original bill in this outlet.");
+      const review = distIssues(rev);
+      check(!review.errors.length, review.errors.join(" "));
+    }
     check(rev?.items?.length, "Add items first.");
     const clearanceRows = rev.items.filter(it => photoNonStock(rev,it));
     const purchaseRows = rev.items.filter(it => !photoNonStock(rev,it));
@@ -1714,6 +1733,7 @@ async function postPurchase(rev) {
     }
     const keys = items.map(() => [mkId(), mkUID()]);
     await transact("PURCH_ADD", pur.invoiceNo + " • " + pur.supplier, root => {
+      check(activeProfile === profile && canImportPurchases(profile), "Account changed. Reopen the bill.");
       const duplicate = distDuplicate(root.purchases, pur);
       if (duplicate) throw Error(distDuplicateText(duplicate));
       if (pur.importId || pur.layout === "vardhman") {
@@ -6474,7 +6494,7 @@ function Sidebar({
     return {
       id,
       i: p.icon,
-      l: p.label,
+      l: !isO && id === "purch" ? "Add purchase bills" : p.label,
       title: k === 0 ? title : null
     };
   }));
@@ -8778,7 +8798,12 @@ function distFileKind(file) {
   if (/\.(png|jpe?g|webp|heic|heif)$/i.test(file.name) || /^image\/(?:png|jpeg|webp|heic|heif)$/.test(file.type)) return "photo";
   return "";
 }
-function distController(key, notify, latest) {
+function staffBillKind(file) {
+  if (!file || /\.(pdf|tsv)$/i.test(file.name) || /^(application\/pdf|text\/tab-separated-values)$/i.test(file.type)) return "";
+  if (/\.csv$/i.test(file.name)) return "csv";
+  return distFileKind(file) === "photo" ? "photo" : "";
+}
+function distController(key, notify, latest, staffOnly = false) {
   const filesSeen = new Map(),
     source = new Map();
   let dir = null,
@@ -8787,6 +8812,7 @@ function distController(key, notify, latest) {
     revision = 0;
   let state = {
     key,
+    staffOnly,
     autoId: "",
     duplicates: [],
     queue: [],
@@ -8826,7 +8852,11 @@ function distController(key, notify, latest) {
   const importOne = async (file, cloud = false, turns = 0, retryId = "", form = "") => {
     let digest;
     try {
-      const kind = distFileKind(file);
+      const kind = staffOnly ? staffBillKind(file) : distFileKind(file);
+      if (staffOnly && (!kind || cloud)) {
+        flag(file, "Choose a CSV file or a bill photo for on-device reading.");
+        return [0, 0, 1];
+      }
       check(kind, "Select a CSV, TSV, PDF or bill photo.");
       check(file.size > 0 && file.size <= 20 * 1024 * 1024, "Select a nonempty file under 20 MB.");
       digest = await distDigest(file);
@@ -8993,7 +9023,7 @@ function distController(key, notify, latest) {
   window.addEventListener("focus", watch);
   document.addEventListener("visibilitychange", watch);
   const rev = revision;
-  distDirectory(key).then(async d => {
+  if (!staffOnly) distDirectory(key).then(async d => {
     if (!active || rev !== revision || !d) return;
     dir = d;
     emit({
@@ -9013,6 +9043,7 @@ function distController(key, notify, latest) {
   }));
   const methods = {
     choose: () => run(async () => {
+      if (staffOnly) return;
       revision++;
       const d = await window.showDirectoryPicker({
         mode: "read",
@@ -9047,6 +9078,7 @@ function distController(key, notify, latest) {
       await scan();
     }),
     disconnect: () => run(async () => {
+      if (staffOnly) return;
       revision++;
       dir = null;
       filesSeen.clear();
@@ -9078,6 +9110,8 @@ function distController(key, notify, latest) {
     })),
     remove,
     original: d => source.get(d.digest),
+    reviewedFile: d => active && !busy && d.verified && !d.error && state.queue.includes(d)
+      ? source.get(d.digest) : null,
     saved: d => {
       remove(d.importId);
       emit({
@@ -9101,7 +9135,9 @@ function distController(key, notify, latest) {
   return methods;
 }
 function useDistributorQueue(user, outlet, purch) {
-  const key = isManager(user) ? JSON.stringify([user.id, outlet]) : "";
+  const staffOnly = !isManager(user);
+  const key = canImportPurchases(user) && (!staffOnly || user.outlets?.includes(outlet))
+    ? JSON.stringify([user.id, outlet]) : "";
   const [state, set] = useState(null),
     latest = useRef(purch);
   latest.current = purch;
@@ -9110,10 +9146,10 @@ function useDistributorQueue(user, outlet, purch) {
       set(null);
       return;
     }
-    const ctl = distController(key, set, latest);
+    const ctl = distController(key, set, latest, staffOnly);
     return () => ctl.close();
-  }, [key]);
-  return state?.key === key ? state : null;
+  }, [key, staffOnly]);
+  return state?.key === key && state.staffOnly === staffOnly ? state : null;
 }
 const distPortals = [{
   id: "focus",
@@ -9423,9 +9459,9 @@ function DistReview({
       items,
       supplier: d.supplier.trim(),
       invoiceNo: d.invoiceNo.trim()
-    });
+    }, sync.staffOnly ? ctl.reviewedFile(d) : null);
     if (!ok) {
-      tell("Purchase unconfirmed. The draft is still here. Check purchase history before retrying.");
+      tell(sync.staffOnly ? "Purchase unconfirmed. Your draft is still here. Ask the owner to check the saved bills before retrying." : "Purchase unconfirmed. The draft is still here. Check purchase history before retrying.");
       return;
     }
     ctl.saved(d);
@@ -9456,6 +9492,8 @@ function DistReview({
       disabled: busy || sync.busy,
       children: [_jsx("h3", {
         children: photo ? "Photo bill preview" : "Review supplier invoice"
+      }), sync.staffOnly && _jsx("p", {
+        children: "Edit the invoice details and items below. Check the bill again after any change. Only the owner can change a saved purchase."
       }), photo && _jsxs("p", {
         children: [d.photoLayout ? billProfiles[d.layout]?.ptr + " → PTR · " : "", "Compare every row with the original for ", _jsx("b", {
           children: PH.shortName
@@ -9536,7 +9574,7 @@ function DistReview({
                   if (confirm("Rotate and read again on this device? This replaces the draft edits.")) ctl.retry(d, false, (d.turns + 1) % 4);
                 },
                 children: "Rotate and read"
-              }), _jsx("button", {
+              }), !sync.staffOnly && _jsx("button", {
                 onClick: () => {
                   if (distCloudConfirm() && confirm("Replace this draft with a new reading?")) ctl.retry(d, true, d.turns);
                 },
@@ -9707,7 +9745,7 @@ function DistributorTab({
     [hover, drag] = useState(false),
     [mode, setMode] = useState("local");
   const uploads = useRef(),
-    camera = useRef();
+    camera = useRef(), csvUpload = useRef();
   useEffect(() => {
     if (sync?.autoId && !sync.busy) {
       open(sync.autoId);
@@ -9717,6 +9755,7 @@ function DistributorTab({
   if (!sync) return _jsx("p", {
     children: "Preparing the invoice inbox\u2026"
   });
+  const staffOnly = !!sync.staffOnly;
   const c = sync.methods,
     canWatch = typeof window.showDirectoryPicker === "function";
   const chosen = sync.queue.find(d => d.importId === review),
@@ -9764,15 +9803,15 @@ function DistributorTab({
         className: "dsLine dsTop",
         children: [_jsxs("div", {
           children: [_jsx("h3", {
-            children: "Distributor invoices"
+            children: staffOnly ? "Add purchase bills" : "Distributor invoices"
           }), _jsx("p", {
-            children: "Save portal exports in one folder or read a bill from a photo."
+            children: staffOnly ? "Upload a CSV or photo. Review and edit each bill before you confirm it." : "Save portal exports in one folder or read a bill from a photo."
           })]
         }), _jsx("span", {
           className: "dsBadge",
           children: PH.shortName
         })]
-      }), _jsxs("div", {
+      }), !staffOnly && _jsxs("div", {
         className: "dsPortals",
         children: [distPortals.map(p => _jsxs("a", {
           className: "dsPortal " + p.id,
@@ -9814,7 +9853,8 @@ function DistributorTab({
         })]
       }), _jsxs("div", {
         className: "dsPanels",
-        children: [_jsxs("div", {
+        style: staffOnly ? {gridTemplateColumns:"minmax(0,1fr)"} : undefined,
+        children: [!staffOnly && _jsxs("div", {
           className: "dsWatch",
           children: [_jsxs("div", {
             className: "dsLine",
@@ -9886,7 +9926,7 @@ function DistributorTab({
                 icon: "camera"
               }), " Read a bill"]
             }), _jsxs("select", {
-              "aria-label": "Photo and PDF reader",
+              "aria-label": staffOnly ? "Photo reader" : "Photo and PDF reader",
               value: mode,
               onChange: e => setMode(e.target.value),
               children: [_jsx("option", {
@@ -9895,7 +9935,7 @@ function DistributorTab({
               }), Object.entries(billProfiles).map(([k, p]) => _jsx("option", {
                 value: k,
                 children: p.supplier
-              }, k)), _jsx("option", {
+              }, k)), !staffOnly && _jsx("option", {
                 value: "cloud",
                 children: "Cloud OCR"
               })]
@@ -9904,7 +9944,12 @@ function DistributorTab({
             children: "Take a straight, well-lit photo of the full bill. Use one invoice per photo. Choose the supplier above if automatic reading misses the table."
           }), _jsxs("div", {
             className: "dsActions",
-            children: [_jsxs("button", {
+            children: [staffOnly && _jsx("button", {
+              disabled: sync.busy,
+              className: "dsPrimary",
+              onClick: () => csvUpload.current?.click(),
+              children: "Upload CSV"
+            }), _jsxs("button", {
               disabled: sync.busy,
               onClick: () => camera.current?.click(),
               className: "dsPrimary",
@@ -9916,10 +9961,13 @@ function DistributorTab({
               onClick: () => uploads.current?.click(),
               children: [_jsx(DistIcon, {
                 icon: "upload"
-              }), "Add files"]
+              }), staffOnly ? "Choose photo" : "Add files"]
             })]
           }), _jsx("small", {
-            children: "CSV, TSV, PDF or photos \xB7 Up to 20 MB per file"
+            children: staffOnly ? "CSV or photos · Up to 20 MB per file" : "CSV, TSV, PDF or photos \xB7 Up to 20 MB per file"
+          }), staffOnly && _jsx("input", {
+            hidden: true, type: "file", multiple: true, accept: ".csv,text/csv",
+            "aria-label": "Upload purchase CSV", ref: csvUpload, onChange: load
           }), _jsx("input", {
             hidden: true,
             type: "file",
@@ -9931,9 +9979,9 @@ function DistributorTab({
           }), _jsx("input", {
             hidden: true,
             type: "file",
-            "aria-label": "Add distributor invoices",
+            "aria-label": staffOnly ? "Choose bill photos" : "Add distributor invoices",
             multiple: true,
-            accept: ".csv,.tsv,.pdf,image/*",
+            accept: staffOnly ? "image/*" : ".csv,.tsv,.pdf,image/*",
             ref: uploads,
             onChange: load
           })]
@@ -9980,7 +10028,7 @@ function DistributorTab({
                 disabled: sync.busy,
                 onClick: () => c.retry(d),
                 children: "Retry"
-              }), ["photo", "pdf"].includes(d.kind) && _jsx("button", {
+              }), !staffOnly && ["photo", "pdf"].includes(d.kind) && _jsx("button", {
                 disabled: sync.busy,
                 onClick: () => distCloudConfirm() && c.retry(d, true),
                 children: "Cloud OCR"
@@ -14891,6 +14939,9 @@ function UsersPage({
               textTransform: "uppercase"
             },
             children: "Page Access (check what this user can see)"
+          }), _jsx("p", {
+            style: {fontSize:12, color:"#475569", marginBottom:10},
+            children: "All staff can upload CSV or photo purchase bills and edit drafts before confirmation at their assigned outlets."
           }), _jsxs("div", {
             style: {
               display: "flex",
@@ -27078,6 +27129,8 @@ function App() {
             purch: purch,
             isO: isO,
             mob: mob
+          }), page === "purch" && !isO && _jsx(DistributorTab, {
+            sync: distributorSync, purch, inv, addPurchase
           }), page === "purch" && isO && _jsx(PurchPage, {
             sync: distributorSync,
             purch: purch,
