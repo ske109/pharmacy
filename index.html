@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>A to Z Pharmacy v3.2.2</title>
+<title>A to Z Pharmacy v3.2.3</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💊</text></svg>">
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
 
@@ -170,8 +170,29 @@ button,input,select{font:inherit}
 .dsTax,.dsPick{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px}.dsPick{margin-bottom:16px;gap:7px}
 @media(max-width:700px){.ds .dsSheet input{font-size:16px}.dsSheet td{padding:6px}.dsSheet td:nth-child(2),.dsSheet th:nth-child(2){left:auto}.dsSheet td{min-width:90px!important}.dsSheet td:nth-child(2){min-width:220px!important}.dsSheet td:first-child,.dsSheet td:last-child{min-width:24px!important}.dsTax{gap:7px}}
 
+/* Sales counter: keep both photo entry points reachable on narrow phones. */
+.checkout .bill-camera-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;max-width:100%}
+.checkout .bill-camera-actions button{display:inline-flex;align-items:center;justify-content:center;gap:7px}
+.checkout .bill-camera-actions [hidden]{display:none!important}
+.checkout .bill-camera{width:min(640px,94vw);margin:auto;background:#fff;color:#153b32;max-height:92dvh;overflow:auto;padding:18px;border:0;border-radius:16px;box-shadow:0 14px 55px #041d1b4d}
+.checkout .bill-camera::backdrop{background:#06221dd9}
+.checkout .bill-camera video{margin:12px 0 4px;max-height:55dvh;background:#0a221c;border-radius:10px;width:100%;object-fit:contain}
+.checkout .bill-camera p,.checkout .bill-scan p{font-size:14px;margin:8px 0 12px}
+.checkout .bill-scan{margin-top:14px;border-top:1px solid #dceae6;padding-top:10px}
+.checkout .bill-scan-review{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.checkout .bill-scan-review>div{flex:1;min-width:min(250px,100%)}
+.checkout .bill-scan img{width:min(205px,100%);max-height:155px;object-fit:contain;background:#f3f7f6;border-radius:9px}
+.checkout .bill-scan summary{cursor:pointer;color:#096b5b;padding:10px 0}
+.checkout .bill-scan pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto;font-size:12px}
+.checkout .bill-photo-hint{background:#fff4db;color:#724608;font-weight:600;padding:8px 12px;border-radius:8px}
+@media(max-width:670px){
+ .checkout .search>label{min-width:100%}
+ .checkout .search .bill-camera-actions{flex:1 1 auto}
+ .checkout .bill-camera-actions button{flex:1 0 auto}
+ .checkout .bill-scan img{width:100%}
+}
 </style>
-<meta name="app-version" content="3.2.2">
+<meta name="app-version" content="3.2.3">
 <meta name="photo-bill-reader" content="5">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 </head><body><div id="root"><div style="padding:45px;font:16px sans-serif">Opening A to Z Pharmacy…</div></div>
@@ -6521,7 +6542,7 @@ function Login({
           fontSize: 13,
           color: "#475569"
         },
-        children: "Authorised staff only \xB7 v3.2.2"
+        children: "Authorised staff only \xB7 v3.2.3"
       })]
     })
   });
@@ -8200,14 +8221,14 @@ function clearEngine(){
 }
 function sendToReader(data,transfer,progress){
   return new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{if(request)request=null;reject(Error("Reading took too long. Choose the supplier layout or use a clearer photo."));clearEngine()},150000)
+    const timer=setTimeout(()=>{if(request)request=null;reject(Error("Reading took too long. Use a clearer photo."));clearEngine()},150000)
     request={resolve,reject,progress,timer}
     try{worker.postMessage(data,transfer)}catch(e){clearTimeout(timer);request=null;reject(e)}
   })
 }
 async function startReader(){
   if(worker)return
-  if(typeof Worker==="undefined"||typeof WebAssembly==="undefined")throw Error("Open the downloaded file in a current Chrome or Edge browser to use the reader.")
+  if(typeof Worker==="undefined"||typeof WebAssembly==="undefined")throw Error("Use a current browser with WebAssembly to read photos.")
   const blob=new Blob([by("workerSource").textContent],{type:"text/javascript"})
   workerURL=URL.createObjectURL(blob)
   worker=new Worker(workerURL)
@@ -8218,7 +8239,7 @@ async function startReader(){
     if(data.error)r.reject(Error(data.error));else r.resolve(data.result)
   }
   worker.onerror=event=>{
-    if(request){clearTimeout(request.timer);request.reject(Error("The browser could not start local OCR. Download the HTML, then open it directly in Chrome or Edge."));request=null}
+    if(request){clearTimeout(request.timer);request.reject(Error("The browser could not start the photo reader. Try a current browser."));request=null}
     clearEngine()
   }
   const wasm=bytes("dataWasm"),lang=bytes("dataLang")
@@ -8406,7 +8427,7 @@ async function scanPhoto(file,turns,mode,report,guard){
 }
 
 
-  return {scanPhoto,clearEngine}
+  return {scanPhoto,clearEngine,startReader,readCanvas}
 }
 function photoNonStock(d,it){
   return !!d.photoLayout && d.layout==="vinayaka" && vinClearance(it)
@@ -12640,6 +12661,648 @@ function InvPage({
 // ══════════════════════════════════════════════
 // BILLING PAGE
 // ══════════════════════════════════════════════
+// New Bill • medicine labels. Reuse the embedded language model and worker
+// source, but keep each job independent of the purchase invoice reader.
+const stripReader = (() => {
+function fmt(m){return [m.name,m.strength,m.form].filter((t,i)=>t&&(!i||!norm(m.name).includes(norm(t)))).join(' ')}
+function turnCanvas(src,q){
+ if(!q)return src;
+ const c=document.createElement('canvas');c.width=q%2?src.height:src.width;c.height=q%2?src.width:src.height;
+ const g=c.getContext('2d');g.translate(c.width/2,c.height/2);g.rotate(q*Math.PI/2);g.drawImage(src,-src.width/2,-src.height/2);return c
+}
+async function labelCanvas(file){
+ let img;
+ try{img=await createImageBitmap(file,{imageOrientation:'from-image'})}
+ catch{const url=URL.createObjectURL(file);try{img=new Image();img.src=url;await img.decode()}finally{URL.revokeObjectURL(url)}}
+ const scale=Math.min(2.3,1800/Math.max(img.width,img.height)),c=document.createElement('canvas');
+ c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);const g=c.getContext('2d');
+ g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(img,0,0,c.width,c.height);img.close?.();
+ return c
+}
+function ink(src){
+ const c=document.createElement('canvas');c.width=src.width;c.height=src.height;const g=c.getContext('2d');
+ g.drawImage(src,0,0);const d=g.getImageData(0,0,c.width,c.height),p=d.data;let coloured=0;
+ for(let i=0;i<p.length;i+=4){const r=p[i],v=p[i+1],b=p[i+2],sat=Math.max(r,v,b)-Math.min(r,v,b);if(sat>48)coloured++;p[i]=p[i+1]=p[i+2]=255-Math.max(0,sat-16)*3.4}
+ if(coloured<64)return null;
+ g.putImageData(d,0,0);return c
+}
+function panels(src){
+ const g=src.getContext('2d'),w=src.width,h=src.height,p=g.getImageData(0,0,w,h).data;
+ const step=5,W=Math.ceil(w/step),H=Math.ceil(h/step),bits=new Uint8Array(W*H);
+ for(let y=0;y<h;y+=step)for(let x=0;x<w;x+=step){
+  const i=(y*w+x)*4,r=p[i],v=p[i+1],b=p[i+2];
+  if(b-r>40&&b-v>28&&r<150)bits[Math.floor(y/step)*W+x/step]=1
+ }
+ let rects=[];
+ for(let i=0;i<bits.length;i++){
+  if(!bits[i])continue;
+  let x0=W,x1=0,y0=H,y1=0,total=0;const open=[i];bits[i]=0;
+  while(open.length){
+   const j=open.pop(),x=j%W,y=Math.floor(j/W);total++;
+   x0=Math.min(x,x0);x1=Math.max(x,x1);y0=Math.min(y0,y);y1=Math.max(y,y1);
+   for(let a of [j-1,j+1,j-W,j+W,j-W+1,j+W-1,j-W-1,j+W+1])if(bits[a]){bits[a]=0;open.push(a)}
+  }
+  const dx=x1-x0+1,dy=y1-y0+1;
+  if(Math.max(dx,dy)>w*.073/step&&Math.min(dx,dy)>=4&&Math.max(dx/dy,dy/dx)>1.75&&total/(dx*dy)>.24)
+   rects.push([x0*step,y0*step,dx*step,dy*step,total])
+ }
+ return rects.sort((a,b)=>b[4]-a[4]).slice(0,5)
+}
+function panelCanvas(src,r,threshold=135,scale=3,height=.87){
+ const [x,y,w,h]=r,c=document.createElement('canvas'),s=Math.min(scale,1100/Math.max(w,h));
+ c.width=w*s;c.height=h*s;const g=c.getContext('2d');g.drawImage(src,x,y,w,h,0,0,c.width,c.height);
+ const a=turnCanvas(c,c.height>c.width?3:0),ag=a.getContext('2d'),im=ag.getImageData(0,0,a.width,a.height),p=im.data;
+ const cols=[];let n=0,X=0,Y=0,XX=0,XY=0;
+ for(let i=0;i<a.width;i++){
+  let lo=a.height,hi=-1;
+  for(let j=0;j<a.height;j++){const k=4*(i+j*a.width);if(p[k+2]-p[k]>47&&p[k+2]-p[k+1]>25){lo=Math.min(lo,j);hi=j}}
+  if(hi-lo<a.height*.30)continue;
+  const mid=(hi+lo)/2;cols.push(hi-lo);
+  X+=i;Y+=mid;XX+=i*i;XY+=i*mid;n++
+ }
+ if(n<5)return a;
+ const slope=(n*XY-X*Y)/(n*XX-X*X),top=(Y-slope*X)/n,hh=cols.sort((a,b)=>a-b)[Math.floor(cols.length*.55)]*height;
+ const out=document.createElement('canvas');out.width=a.width+36;out.height=hh+36;
+ const og=out.getContext('2d');og.fillStyle='#fff';og.fillRect(0,0,out.width,out.height);
+ const clean=og.getImageData(0,0,out.width,out.height);
+ for(let i=5;i<a.width-5;i++)for(let j=0;j<hh;j++){
+  const k=4*(i+Math.round(top+slope*i+j-hh/2)*a.width),z=4*(i+18+(j+18)*out.width);
+  const lum=p[k]*.5+p[k+1]*.5;
+  clean.data[z]=clean.data[z+1]=clean.data[z+2]=(threshold-lum)*5+128
+ }
+ og.putImageData(clean,0,0);return out
+}
+
+/*MATCH*/
+const fold=s=>norm(s).replace(/(\d),(\d)/g,'$1.$2').replace(/(\d)([a-z])/g,'$1 $2').replace(/([a-z])(\d)/g,'$1 $2').replace(/[^a-z0-9.]+/g,' ').replace(/\.(?!\d)/g,' ').replace(/\b(tablets?|tabs?)\b/g,'tab').replace(/\b(capsules?|caps?)\b/g,'cap').replace(/\bmilligrams?\b/g,'mg').replace(/\s+/g,' ').trim();
+const simple=s=>norm(s).replace(/[^a-z0-9]/g,'');
+const generic=new Set('tab cap ip bp usp mg ml mcg g gm iu syr syrup injection cream gel pack strip tablets capsules drops solution oral powder'.split(' '));
+function closeWord(x,y){
+ if(x===y)return true;
+ if(x.length<5||Math.abs(x.length-y.length)>1)return false;
+ let a=0,b=0,miss=0;
+ while(a<x.length&&b<y.length){
+  if(x[a]===y[b]){a++;b++;continue}
+  if(++miss>1)return false;if(x.length>=y.length)a++;if(y.length>=x.length)b++
+ }
+ return miss+x.length-a+y.length-b<=1
+}
+function describe(m){
+ const label=fold(fmt(m)),words=label.split(' '),brand=words.find(k=>/^[a-z]+$/.test(k)&&!generic.has(k))||words[0];
+ return {m,label,words,brand,nums:words.filter(k=>/^\d/.test(k)),batch:simple(m.batch)}
+}
+function lookup(catalog,input,photo=false,codes=[]){
+ const q=fold(input),tokens=q.split(' ').filter(Boolean),set=new Set(tokens),nums=tokens.filter(k=>/^\d/.test(k)),compact=simple(input);
+ const batches=photo?new Set(Array.from(String(input).matchAll(/\b(?:b\s*\.?\s*no|batch(?:\s*no)?|lot)\s*[.:#-]*\s*([a-z0-9-]{4,})/gi),v=>simple(v[1]))):null;
+ const words=[...new Set(tokens.filter(t=>/^[a-z]{3,}$/.test(t)&&!generic.has(t)))];
+ const result=[],cache=new Map(),now=Date.now();
+ for(const d of catalog){
+  const {m,label,brand,batch}=d;if(reason(m,now))continue;
+  const code=[m.barcode,m.uid].some(x=>x&&(codes.includes(String(x))||(!photo&&norm(x)===norm(input))));
+  const batchExact=batch&&(!photo?batch===compact:batches.has(batch)||(batch.length>=6&&/[a-z]/.test(batch)&&/\d/.test(batch)&&compact.includes(batch)));
+  let score=0,exact=false,why='';
+  if(code){score=200;exact=true;why='Barcode'}
+  else if(batchExact&&(!photo||set.has(brand))){score=145;exact=true;why='Batch'}
+  else if(!photo){
+   if(!q||!compact)continue;
+   if(nums.some(n=>!d.nums.includes(n))){if(compact.length>=3&&batch.startsWith(compact))result.push({m,score:60,exact:false,why:'Partial batch'});continue}
+   const named=tokens.filter(t=>!generic.has(t));
+   if(!named.length)continue;
+   const all=named.every(t=>d.words.includes(t)),partial=tokens.every(t=>generic.has(t)||d.words.some(k=>k.startsWith(t)));
+   exact=all&&set.has(brand);
+   if(label===q)score=115;
+   else if(exact)score=100;
+   else if(partial||simple(label).includes(compact)||batch.startsWith(compact))score=75;
+   else if(words.some(w=>closeWord(brand,w)))score=50;
+   why=exact?'Name':'Possible match'
+  }else{
+   if(brand.length<3&&!batchExact)continue;
+   if(!cache.has(brand))cache.set(brand,set.has(brand)?75:brand.length>=5&&tokens.some(t=>t.includes(brand))?65:words.some(t=>closeWord(brand,t))?48:0);
+   score=cache.get(brand);
+   if(batchExact){score+=45;why='Check batch'}
+   if(!score && brand.length>=6 && d.nums.length && d.nums.every(n=>set.has(n)) &&
+       words.some(w=>w.slice(0,3)===brand.slice(0,3)&&w.slice(-1)===brand.slice(-1)&&Math.abs(w.length-brand.length)<=1))score=32;
+   if(score&&brand.length===3&&!d.nums.length&&tokens.filter(t=>t===brand).length<2)score=18;
+   if(score){
+    const extra=d.words.filter(t=>t!==brand&&!generic.has(t)&&!/^\d/.test(t));
+    score+=Math.min(18,extra.filter(t=>set.has(t)).length*9);
+    if(d.nums.length)score+=d.nums.every(n=>set.has(n))?18:-8;
+    if(score>=75&&set.has(brand)&&d.nums.every(n=>set.has(n))&&extra.every(t=>set.has(t)))exact=true;
+    why=why||(exact?'Label':'Possible label')
+   }
+  }
+  if(score>0)result.push({m,score,exact,why})
+ }
+ const filtered=photo&&result.some(r=>r.score>=48)?result.filter(r=>r.score>=32):result;
+ return filtered.sort((a,b)=>b.score-a.score||expiryDay(a.m.expiry).localeCompare(expiryDay(b.m.expiry)))
+}
+
+
+  // OCR can see a product name on several different packs. Never let a
+  // fuzzy brand match override an explicit lot, expiry or dosage on the strip.
+  function evidence(text) {
+    // Spaces and month names are common on dot-matrix pack labels.
+    text=text.replace(/(\d)[ \t]*([.\/-])[ \t]*(?=\d)/g,'$1$2')
+      .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[. \/-]+(\d{2}|\d{4})\b/gi,
+        (_,mon,year)=>(1+'janfebmaraprmayjunjulaugsepoctnovdec'.indexOf(mon.toLowerCase())/3)+'/'+year);
+    const values=(rx,clean)=>[...new Set(Array.from(text.matchAll(rx),v=>clean(v[1])))];
+    const batches=values(/\b(?:batch(?:\s*(?:number|no|id))?|b\s*[.\/]?\s*n(?:o)?|lot(?:\s*no)?)\b[.:#\s-]*([a-z0-9][a-z0-9\/-]{1,23})/gi,simple);
+    const dates=values(/\b(?:exp(?:iry|ires)?(?:[.\s]*date)?|use\s+before)\b[.\s:-]*(\d{1,4}[-\/.]\d{1,4}(?:[-\/.]\d{2,4})?)\b/gi,expiryDay);
+    const prices=values(/\bm\.?\s*r\.?\s*p\.?[.\s:-]*(?:rs\.?|₹|inr)?\s*(\d+(?:\.\d{1,2})?)(?![\d.])/gi,Number);
+    return {batches,dates,prices};
+  }
+  const doses=s=>Array.from(fold(s).matchAll(/\b(\d+(?:\.\d+)?)\s*(mcg|mg|iu|gm?|ml)\b/g),v=>Number(v[1])+(v[2]==='gm'?'g':v[2]));
+  function match(inventory,raw,codes=[]) {
+    const rows=lookup(inventory.map(describe),raw,true,codes);
+    const {batches,dates,prices}=evidence(raw);
+    const tokens=fold(raw).split(' '),words=new Set(tokens),printed=doses(raw);
+    const forms=['tab','cap','gel','cream','injection','drops','syrup'];
+    const expired=dates.some(date=>date && date<dayIST());
+    const unclear=batches.length>1 || dates.length>1 || dates.includes('') || prices.length>1;
+    const knownCode=rows.some(r=>r.why==='Barcode');
+    const safe=[];
+    for(const r of rows) {
+      const {m}=r,d=describe(m);
+      if(expired||unclear||!(Number(m.mrp)>0))continue;
+      if(knownCode&&r.why!=='Barcode')continue;
+      if(batches.length && batches[0]!==simple(m.batch))continue;
+      if(dates.length && dates[0].slice(0,7)!==expiryDay(m.expiry).slice(0,7))continue;
+      if(prices.length && Math.abs(prices[0]-Number(m.mrp))>.005)continue;
+      const stockDose=doses(d.label);
+      // Some suppliers print only the number after the brand (e.g. 250).
+      const suffix=tokens.filter((t,i)=>i>0&&tokens[i-1]===d.brand&&/^\d/.test(t));
+      if(d.nums.length && suffix.some(n=>!d.nums.includes(n)))continue;
+      if(printed.length && stockDose.length && !stockDose.every(x=>printed.includes(x)))continue;
+      if(printed.length && !stockDose.length && d.nums.length && !d.nums.some(n=>printed.some(p=>parseFloat(p)===Number(n))))continue;
+      if(forms.some(f=>words.has(f))&&forms.some(f=>d.words.includes(f))&&!forms.some(f=>words.has(f)&&d.words.includes(f)))continue;
+      // Missing or uncertain text is a suggestion only. Even a unique
+      // result must have positive evidence before filling an editable line.
+      const fullName=words.has(d.brand)&&d.words.every(w=>generic.has(w)||words.has(w));
+      const specific=batches.length || (d.nums.length && d.nums.every(n=>words.has(n)));
+      const matchesDose=printed.every(x=>stockDose.includes(x)||
+        (!stockDose.length && d.nums.includes(String(parseFloat(x))) && batches.length===1));
+      const canFill=r.why==='Barcode' || (r.exact && fullName && specific &&
+        matchesDose && !forms.some(f=>words.has(f)&&!d.words.includes(f)));
+      safe.push({...r,canFill});
+    }
+    const sharedBarcode=knownCode && inventory.filter(m=>[m.barcode,m.uid].some(x=>x&&codes.includes(String(x)))).length>1;
+    const auto=safe.length===1 && safe[0].canFill && codes.length<=1 && (!sharedBarcode||batches.length===1);
+    const msg=expired?'The printed expiry has passed. Check the pack.':
+      unclear?'Conflicting label details. Photograph one pack in focus.':
+      safe.length?'Select the matching medicine and batch. Check strength and expiry against the pack.':
+      rows.length?'The label and available stock do not agree. Check the batch, strength, expiry and MRP.':
+      'No clear stock match. Try a closer photo or search by name.';
+    return {rows:safe,auto,msg};
+  }
+  async function read(file,angle,engine,current,inventory,status,preview) {
+    check(file.size<=22*1024*1024,'Use a photo under 22 MB.');
+    check(!file.type||/^image\/(?!svg)/i.test(file.type),'Choose a photograph of the pack.');
+    const src=turnCanvas(await labelCanvas(file),angle);
+    if(!current())return;
+    check(Math.min(src.width,src.height)>90,'Take a closer photo of the strip.');
+    preview(src);
+    const codes=[];
+    let raw='',result;
+    if(window.BarcodeDetector)try{
+      for(const v of await new BarcodeDetector().detect(src))if(v.rawValue&&!codes.includes(v.rawValue))codes.push(v.rawValue);
+    }catch{}
+    if(!current())return;
+    // A product barcode can be shared by several lots, including old stock.
+    // Fast-path only one unambiguous code. Otherwise read the printed batch.
+    if(codes.length===1&&inventory().filter(m=>[m.barcode,m.uid].some(x=>x&&String(x)===codes[0])).length===1
+       &&match(inventory(),raw,codes).auto)return {raw,codes};
+    await engine.startReader();
+    // The tested strip reader isolates coloured brand bands, then retries
+    // rotated colour and plain images. Keep the recognized text in memory only.
+    const pass=async(c,psm,label)=>{
+      if(!current())throw Error('Cancelled');
+      status(label+'…');
+      const out=await engine.readCanvas(c,()=>{},'',psm);
+      if(!current())throw Error('Cancelled');
+      raw+='\n'+out.text;
+      result=match(inventory(),raw,codes);
+      return result.rows.some(r=>r.exact||r.score>=80);
+    };
+    for(const r of panels(src).slice(0,2)){
+      if(await pass(panelCanvas(src,r,155,3,.82),7,'Reading coloured band'))break;
+      if(await pass(panelCanvas(src,r,85,2,.82),7,'Checking small print'))break;
+    }
+    if(!result?.rows.some(r=>r.score>=48)){
+      const color=ink(src);
+      if(color)for(const rot of [0,3,2,1]){
+        if(await pass(turnCanvas(color,rot),11,'Reading brand at '+(rot*90)+'°'))break;
+      }
+    }
+    // Small black batch and expiry text often sits outside a coloured band.
+    // Include a plain pass before choosing a stock record by brand alone.
+    const plain=!result?.rows.some(r=>r.exact||r.score>=80);
+    for(const rot of (plain?[0,2,3,1]:[0])){
+      if(await pass(turnCanvas(src,rot),11,'Checking pack at '+(rot*90)+'°'))break;
+      if(result.rows.some(r=>r.score>=60))break;
+    }
+    return {raw:raw.trim(),codes};
+  }
+  return {read,match,fmt};
+})();
+
+
+// A scan is tied to the current draft and outlet. Cancel on navigation,
+// new input or a replacement photo, including late camera permission results.
+function useBillCamera({
+  inv,
+  storeKey,
+  busy,
+  onFill,
+  onStart
+}) {
+  const [scan, show] = useState(null),
+    [camera, say] = useState({
+      msg: '',
+      ready: false
+    });
+  const latest = useRef(),
+    active = useRef(),
+    generation = useRef(0);
+  const dialog = useRef(),
+    video = useRef(),
+    capture = useRef(),
+    files = useRef(),
+    stream = useRef();
+  const outlet = getCurrentOutlet();
+  latest.current = {
+    inv,
+    onFill,
+    busy,
+    storeKey
+  };
+  const valid = id => id === generation.current && latest.current.storeKey === storeKey && getCurrentOutlet() === outlet && !latest.current.busy;
+  function stopCamera() {
+    const media = stream.current;
+    stream.current = null;
+    if (media) for (const t of media.getTracks()) {
+      t.onended = null;
+      t.stop();
+    }
+    if (video.current) {
+      video.current.onloadeddata = null;
+      video.current.srcObject = null;
+    }
+  }
+  function cancel() {
+    ++generation.current;
+    active.current?.engine?.clearEngine();
+    active.current = null;
+    stopCamera();
+    if (dialog.current?.open) dialog.current.close();
+  }
+  function clear() {
+    cancel();
+    show(null);
+  }
+  useEffect(() => {
+    show(null);
+    const hidden = () => {
+      if (document.hidden && dialog.current?.open) clear();
+    };
+    window.addEventListener('pagehide', clear);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('pagehide', clear);
+      document.removeEventListener('visibilitychange', hidden);
+      cancel();
+    };
+  }, [storeKey]);
+  function ready() {
+    if (busy) return false;
+    clear();
+    onStart();
+    if (!inv.some(m => !reason(m) && Number(m.mrp) > 0)) {
+      show({
+        msg: 'No available batches in this outlet. Check stock or search by name.'
+      });
+      return false;
+    }
+    return true;
+  }
+  function choose(ref) {
+    if (ready()) ref.current?.click();
+  }
+  function fallback(msg) {
+    stopCamera();
+    say({
+      msg,
+      ready: false
+    });
+  }
+  async function openCamera() {
+    if (dialog.current?.open || !ready()) return;
+    if (!dialog.current?.showModal) {
+      capture.current?.click();
+      return;
+    }
+    const id = generation.current;
+    const current = () => valid(id) && dialog.current?.open;
+    say({
+      msg: 'Opening camera… Allow access when asked.',
+      opening: true,
+      ready: false
+    });
+    dialog.current.showModal();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      fallback('Live preview is unavailable. Use the device camera or choose a photo.');
+      return;
+    }
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: {
+            ideal: 'environment'
+          },
+          width: {
+            ideal: 1920
+          },
+          height: {
+            ideal: 1080
+          }
+        },
+        audio: false
+      });
+      if (!current()) {
+        media.getTracks().forEach(t => t.stop());
+        return;
+      }
+      stream.current = media;
+      const v = video.current;
+      const enable = () => {
+        if (!current() || stream.current !== media || !v.videoWidth || !v.videoHeight) return;
+        say({
+          msg: 'Keep the medicine name, strength and batch in focus.',
+          ready: true
+        });
+      };
+      v.onloadeddata = enable;
+      v.muted = true;
+      v.srcObject = media;
+      for (const t of media.getTracks()) t.onended = () => {
+        if (current()) fallback('Camera stopped. Choose a photo or use the device camera.');
+      };
+      await v.play();
+      enable();
+    } catch (e) {
+      if (current()) fallback(e.name === 'NotAllowedError' ? 'Camera access is blocked. Allow it in your browser or upload a photo.' : e.name === 'NotReadableError' ? 'Another app may be using the camera. Close it and try again.' : 'No live camera available. Use the device camera or upload a photo.');
+    }
+  }
+  function snap() {
+    const v = video.current;
+    if (!stream.current || !camera.ready || !v?.videoWidth || !v.videoHeight) return;
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    const fail = () => show({
+      msg: 'Could not capture the label. Try the device camera or upload a photo.'
+    });
+    try {
+      c.getContext('2d').drawImage(v, 0, 0);
+      clear();
+      const id = generation.current;
+      show({
+        reading: true,
+        msg: 'Capturing label…'
+      });
+      c.toBlob(blob => {
+        if (valid(id)) {
+          if (blob) readPhoto(blob);else fail();
+        }
+      }, 'image/jpeg', .96);
+    } catch {
+      clear();
+      fail();
+    }
+  }
+  function selectStock(m) {
+    const fresh = latest.current.inv.find(x => x.id === m.id);
+    if (!fresh || reason(fresh) || identity(fresh) !== identity(m) || Number(fresh.mrp) !== Number(m.mrp) || Number(fresh.gstRate || 0) !== Number(m.gstRate || 0)) {
+      clear();
+      show({
+        msg: 'Stock has changed. Scan the pack again.'
+      });
+      return;
+    }
+    latest.current.onFill(fresh, true);
+    // The new line may be below the fold when a draft has several items.
+    const id = generation.current;
+    window.requestAnimationFrame?.(() => {
+      if (valid(id)) document.getElementById('bill-line-' + fresh.id + '-' + (Number(fresh.stock) < 1 ? 'unit' : 'pack'))?.scrollIntoView?.({
+        block: 'nearest'
+      });
+    });
+  }
+  async function readPhoto(file, angle = 0) {
+    if (!file || !ready()) return;
+    const id = generation.current,
+      engine = newPhotoReader();
+    active.current = {
+      file,
+      angle,
+      engine
+    };
+    const current = () => valid(id);
+    let image = '';
+    const update = msg => {
+      if (current()) show({
+        reading: true,
+        msg,
+        image
+      });
+    };
+    update('Reading label…');
+    try {
+      const data = await stripReader.read(file, angle, engine, current, () => latest.current.inv, update, src => {
+        const c = document.createElement('canvas'),
+          scale = Math.min(1, 640 / Math.max(src.width, src.height));
+        c.width = Math.max(1, Math.round(src.width * scale));
+        c.height = Math.max(1, Math.round(src.height * scale));
+        c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+        image = c.toDataURL('image/jpeg', .84);
+        update('Checking barcode…');
+      });
+      if (!current() || !data) return;
+      const {
+        rows,
+        auto,
+        msg
+      } = stripReader.match(latest.current.inv, data.raw, data.codes);
+      if (auto) {
+        selectStock(rows[0].m);
+        return;
+      }
+      show({
+        image,
+        msg,
+        raw: data.raw,
+        rows: rows.slice(0, 14),
+        more: rows.length > 14
+      });
+    } catch (e) {
+      if (current()) show({
+        image,
+        msg: (e.name === 'Error' ? e.message : 'Could not read this photo.') + ' Try a clear JPG or search by name.'
+      });
+    } finally {
+      engine.clearEngine();
+      if (active.current?.engine === engine) active.current.engine = null;
+    }
+  }
+  function chosen(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) return readPhoto(file);
+  }
+  const controls = /*#__PURE__*/_jsxs("div", {
+    className: "bill-camera-actions",
+    children: [/*#__PURE__*/_jsxs("button", {
+      type: "button",
+      onClick: openCamera,
+      title: "Scan a medicine strip or box",
+      children: [/*#__PURE__*/_jsx(DistIcon, {
+        icon: "camera"
+      }), "Camera"]
+    }), /*#__PURE__*/_jsxs("button", {
+      type: "button",
+      className: "alt",
+      onClick: () => choose(files),
+      children: [/*#__PURE__*/_jsx(DistIcon, {
+        icon: "upload"
+      }), "Upload photo"]
+    }), /*#__PURE__*/_jsx("button", {
+      type: "button",
+      className: "alt",
+      onClick: openCamera,
+      title: "Scan the barcode on a medicine pack",
+      children: "Barcode"
+    }), /*#__PURE__*/_jsx("input", {
+      type: "file",
+      hidden: true,
+      accept: "image/*",
+      capture: "environment",
+      ref: capture,
+      onChange: chosen,
+      "aria-label": "Take a medicine photo"
+    }), /*#__PURE__*/_jsx("input", {
+      type: "file",
+      hidden: true,
+      accept: "image/*",
+      ref: files,
+      onChange: chosen,
+      "aria-label": "Choose a medicine photo"
+    }), /*#__PURE__*/_jsxs("dialog", {
+      ref: dialog,
+      className: "bill-camera",
+      "aria-label": "Scan a medicine pack",
+      onCancel: clear,
+      onClose: () => {
+        if (!dialog.current?.open) stopCamera();
+      },
+      children: [/*#__PURE__*/_jsxs("div", {
+        className: "line",
+        children: [/*#__PURE__*/_jsx("strong", {
+          children: "Scan a medicine pack"
+        }), /*#__PURE__*/_jsx("button", {
+          type: "button",
+          className: "alt",
+          onClick: clear,
+          children: "Close"
+        })]
+      }), /*#__PURE__*/_jsx("video", {
+        ref: video,
+        muted: true,
+        playsInline: true,
+        hidden: !camera.ready && !camera.opening
+      }), /*#__PURE__*/_jsx("p", {
+        role: "status",
+        children: camera.msg
+      }), /*#__PURE__*/_jsxs("div", {
+        className: "bill-camera-actions",
+        children: [camera.ready && /*#__PURE__*/_jsxs("button", {
+          type: "button",
+          onClick: snap,
+          children: [/*#__PURE__*/_jsx(DistIcon, {
+            icon: "camera"
+          }), "Take photo"]
+        }), /*#__PURE__*/_jsx("button", {
+          type: "button",
+          className: "alt",
+          onClick: () => choose(capture),
+          children: "Device camera"
+        }), /*#__PURE__*/_jsx("button", {
+          type: "button",
+          className: "alt",
+          onClick: () => choose(files),
+          children: "Choose photo"
+        })]
+      })]
+    })]
+  });
+  const preview = scan && /*#__PURE__*/_jsxs("div", {
+    className: "bill-scan",
+    children: [/*#__PURE__*/_jsxs("div", {
+      className: "bill-scan-review",
+      children: [scan.image && /*#__PURE__*/_jsx("img", {
+        src: scan.image,
+        alt: "Selected medicine label"
+      }), /*#__PURE__*/_jsxs("div", {
+        children: [/*#__PURE__*/_jsx("p", {
+          role: "status",
+          children: scan.msg
+        }), scan.more && /*#__PURE__*/_jsx("p", {
+          children: "Showing 14 matches. Search by batch to narrow the list."
+        }), /*#__PURE__*/_jsxs("div", {
+          className: "bill-camera-actions",
+          children: [scan.image && !scan.reading && /*#__PURE__*/_jsx("button", {
+            type: "button",
+            className: "alt",
+            onClick: () => {
+              const job = active.current;
+              if (job) readPhoto(job.file, (job.angle + 1) % 4);
+            },
+            children: "Rotate & read again"
+          }), /*#__PURE__*/_jsx("button", {
+            type: "button",
+            className: "alt",
+            onClick: clear,
+            children: scan.reading ? 'Cancel scan' : 'Clear photo'
+          })]
+        })]
+      })]
+    }), scan.raw && /*#__PURE__*/_jsxs("details", {
+      children: [/*#__PURE__*/_jsx("summary", {
+        children: "Text read from label"
+      }), /*#__PURE__*/_jsx("pre", {
+        children: scan.raw
+      })]
+    }), scan.rows?.map(({
+      m
+    }) => /*#__PURE__*/_jsxs("button", {
+      type: "button",
+      className: "result",
+      onClick: () => selectStock(m),
+      children: [/*#__PURE__*/_jsxs("strong", {
+        children: [stripReader.fmt(m), " \xB7 ", m.pack]
+      }), /*#__PURE__*/_jsxs("span", {
+        children: ["Batch ", m.batch, " \xB7 Exp ", m.expiry, " \xB7 Rack ", m.rack || '–']
+      }), /*#__PURE__*/_jsxs("b", {
+        children: ["\u20B9", f2(m.mrp), " \xB7 ", unitsSafe(m), " units"]
+      })]
+    }, m.id))]
+  });
+  return {
+    controls,
+    preview,
+    clear,
+    reading: !!scan?.reading
+  };
+}
+
 function BillPage({
   inv,
   showBill,
@@ -12701,14 +13364,14 @@ function BillPage({
     [notice, tell] = useState(""),
     [sq, setSq] = useState(""),
     [picked, select] = useState(0);
-  const [scanning, setScanning] = useState(false),
-    [scanResult, setScanResult] = useState(null),
-    [barcodeScanning, setBarcodeScanning] = useState(false);
   const [storageOK, markStored] = useState(true);
-  const search = useRef(),
-    camRef = useRef(),
-    barcodeRef = useRef(),
-    voiceActive = useRef(false);
+  const search = useRef(), voiceActive = useRef(null);
+  const stopVoice=()=>{
+    const r=voiceActive.current;
+    voiceActive.current=null;
+    r?.abort?.();
+  };
+  useEffect(()=>stopVoice,[storeKey]);
   const items = form.items;
   const patch = values => {
     tell("");
@@ -12739,187 +13402,60 @@ function BillPage({
     if (!editing) sessionStorage.removeItem(storeKey);
     set(empty());
     setSq("");
-    setScanResult(null);
+    stopVoice();
+    camera.clear();
     tell("");
   };
-  const candidatesNow = scanResult?.ids ? inv.filter(m => scanResult.ids.includes(m.id)) : !norm(sq) ? [] : inv.filter(m => norm([m.name, m.batch, m.uid, m.barcode, m.strength, m.form].join(" ")).includes(norm(sq)));
+  const candidatesNow = !norm(sq) ? [] : inv.filter(m => norm([m.name, m.batch, m.uid, m.barcode, m.strength, m.form].join(" ")).includes(norm(sq)));
   const results = candidatesNow.sort((a, b) => Number(!!reason(a)) - Number(!!reason(b)) || getDaysToExpiry(a) - getDaysToExpiry(b)).slice(0, 15);
-  const addIt = m => {
+  // Both entry methods use the same stock record and price calculation.
+  // The photo hint stays in the draft only. Never save label text or pixels.
+  const addIt = (m, fromPhoto=false) => {
     try {
       const line = makeLine(m, Number(m.stock) < 1),
         idx = items.findIndex(i => i.mid === m.id && !!i.loose === line.loose);
-      if (idx < 0) patch({
-        items: [...items, line]
-      });else update(idx, {
-        qty: Number(items[idx].qty) + 1
-      });
+      const hint = fromPhoto ? {fromPhoto:true} : {};
+      if (idx < 0) patch({items:[...items,{...line,...hint}]});
+      else update(idx,{qty:Number(items[idx].qty)+1,...hint});
       setSq("");
-      setScanResult(null);
+      stopVoice();
+      camera.clear();
       select(0);
-      search.current?.focus();
+      if (!fromPhoto) search.current?.focus();
     } catch (e) {
       tell(e.message);
     }
   };
-  function present(matches, label) {
-    setSq("");
-    select(0);
-    setScanResult({
-      ids: matches.map(m => m.id),
-      msg: label + (matches.length ? " • Check strength, form, lot and expiry before adding." : " • No eligible match. Check the pack and search manually.")
-    });
-  }
-  // Barcode scanner using BarcodeDetector API (Chrome/Edge/Android)
-  const doBarcodeScan = async function () {
-    if (!("BarcodeDetector" in window)) {
-      alert("Barcode scanning is not supported in this browser. Use Chrome on Android for best results.");
-      return;
-    }
-    barcodeRef.current && barcodeRef.current.click();
-  };
-  const handleBarcodeImage = async function (e) {
-    var file = e.target.files[0];
-    if (!file) return;
-    setBarcodeScanning(true);
-    try {
-      var bitmap = await createImageBitmap(file);
-      var detector = new BarcodeDetector({
-        formats: ["ean_13", "ean_8", "code_128", "code_39", "qr_code"]
-      });
-      var barcodes = await detector.detect(bitmap);
-      if (barcodes.length === 0) {
-        setScanResult({
-          type: "err",
-          msg: "No barcode detected. Try again with better lighting."
-        });
-        setBarcodeScanning(false);
-        e.target.value = "";
-        return;
-      }
-      var code = barcodes[0].rawValue;
-      // Search inventory for this barcode/name
-      present(inv.filter(m => !reason(m) && (m.barcode === code || m.uid === code)), "Barcode " + code);
-    } catch (err) {
-      setScanResult({
-        type: "err",
-        msg: "Barcode scan error: " + err.message
-      });
-    }
-    setBarcodeScanning(false);
-    e.target.value = "";
-  };
-  // Camera scan — reads medicine strip/box image using Azure Document Intelligence
-  const doScan = async e => {
-    const file = e.target.files[0];
-    if (!file) return;
-    setScanning(true);
-    setScanResult(null);
-    try {
-      // Convert to base64 for Azure OCR via Cloudflare Worker
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-      setScanResult({
-        type: "info",
-        msg: "Reading strip with Azure OCR..."
-      });
-      const resp = await fetch(PROXY_URL + "/ocr", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          base64,
-          filename: file.name,
-          filetype: file.type || "image/jpeg"
-        })
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || "OCR request failed (" + resp.status + ")");
-      }
-      const ocrData = await resp.json();
-      if (!ocrData.ok) throw new Error(ocrData.error || "OCR failed");
-      const rawText = normalizeInvoiceText(ocrData.text || "");
-
-      // ── Smart pharmacy-aware field extraction ──────────────────────────────
-      const lines = rawText.split("\n").map(l => l.trim()).filter(Boolean);
-      const joined = lines.join(" ");
-
-      // Name: prefer branded line (top quarter), fall back to INN+dosage line
-      // Brand names (MEFTAL-SPAS, INSUPEN etc) often have no dosage on same line
-      const topLines = lines.slice(0, Math.max(3, Math.ceil(lines.length / 4)));
-      const brandLine = topLines.find(l => l.length > 3 && /[A-Z]{3,}/i.test(l) && !/^(mfg|batch|b\.no|exp|use|keep|store|rx|\d)/i.test(l)) || "";
-      const nameLines = lines.slice(0, Math.ceil(lines.length / 2)).filter(l => l.length > 4 && /[a-z]/i.test(l) && (/\d+\s*mg|\d+\s*ml|\d+\s*mcg|\d+\s*iu|\d+\s*g\b/i.test(l) || /tab|cap|inj|syp|gel|cream|drop|spray/i.test(l)));
-      const dosageLine = nameLines.sort((a, b) => b.length - a.length)[0] || "";
-      // Use brand if it looks like a proper name (short, all-caps brand), else use dosage line
-      const name = (brandLine && brandLine.length <= 40 ? brandLine : dosageLine) || dosageLine || brandLine || lines.filter(l => l.length > 4 && /[a-z]/i.test(l))[0] || "";
-
-      // Manufacturer: line with known pharma keywords
-      const mfgLine = lines.find(l => /ltd|pvt|pharma|lab|laboratories|healthcare|biotech|lifescience|india|cipla|sun|zydus|lupin|torrent|glenmark|abbott|pfizer|novartis|sanofi|dr\.?\s*reddy|mankind|alkem|micro|cadila/i.test(l)) || "";
-      const manufacturer = mfgLine.replace(/^[^a-z]*/i, "").slice(0, 60).trim();
-
-      // Batch: B.No / Batch No / Lot / Mfg B
-      const batchM = joined.match(/(?:batch(?:\s*(?:number|no))?|b\.?\s*no|lot(?:\s*no)?|b\/n)[.:\s#-]*([A-Z0-9][A-Z0-9\/-]{1,23})/i);
-      const batch = batchM ? batchM[1].trim() : "";
-
-      // Expiry: Exp / Use before / MFD patterns
-      const expiryM = joined.match(/(?:exp(?:iry|\.)?|use\s*before|expiry\s*date|exp\s*date)[.:\s]*(\d{1,2}[\/\-.]\d{2,4}(?:[\/\-.]\d{2,4})?)/i) || joined.match(/(\d{2}[\/\-]\d{4})/);
-      let expiry = expiryM ? expiryM[1].trim() : "";
-      if (expiry && !expiryDay(expiry)) throw Error("Check expiry");
-      if (expiry && expiryDay(expiry) < dayIST()) throw Error("Expired pack. Do not add.");
-      // Pack: 10 Tab / 15 Caps / 30ml etc.
-      const packM = joined.match(/(\d+)\s*(tablets?|tabs?|capsules?|caps?|ml|mg|strips?|units?|vials?|ampoules?)/i);
-      const pack = packM ? packM[1] + " " + packM[2] : "";
-
-      // MRP: look for ₹ / Rs / MRP followed by number
-      const mrpM = joined.match(/(?:m\.?r\.?p\.?|rs\.?|₹)[.\s:]*(\d+(?:\.\d{1,2})?)/i) || joined.match(/(\d{2,4}\.\d{2})(?!\s*%)/);
-      const mrp = mrpM ? parseFloat(mrpM[1]) : 0;
-      const strengths = [...new Set(dosageLine.match(/\d+(?:\.\d+)?\s*(?:mcg|mg|g|ml|iu)\b/ig) || [])];
-      const parsed = {
-        name: [name.slice(0, 80), ...strengths].join(" "),
-        manufacturer: manufacturer.slice(0, 60),
-        batch,
-        expiry,
-        pack,
-        mrp
-      };
-      present(candidates(inv, parsed), "Read " + parsed.name + " · " + (parsed.batch || "batch unknown") + " · " + (parsed.expiry || "expiry unknown"));
-    } catch (err) {
-      console.error("doScan error:", err);
-      setScanResult({
-        type: "err",
-        msg: err.message === "Expired pack. Do not add." ? err.message : "Could not verify the scan. Review the pack."
-      });
-    }
-    setScanning(false);
-    e.target.value = "";
-  };
+  const camera = useBillCamera({
+    inv,storeKey,busy,onFill:addIt,
+    onStart:()=>{stopVoice();setSq("");select(0);tell("")}
+  });
   function speak() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       tell("Voice input unavailable. Type a medicine or scan its barcode.");
       return;
     }
-    const r = new SR();
+    camera.clear();
+    stopVoice();
+    const r = voiceActive.current = new SR();
     r.lang = "en-IN";
     r.onresult = e => {
-      setScanResult(null);
+      if(voiceActive.current!==r)return;
       setSq(e.results[0][0].transcript.trim().replace(/[.,!?]+$/, ""));
       select(0);
     };
-    r.onerror = () => tell("Voice input failed. Please type the medicine name.");
+    r.onerror = () => {if(voiceActive.current===r)tell("Voice input failed. Please type the medicine name.")};
+    r.onend = () => {if(voiceActive.current===r)voiceActive.current=null};
     r.start();
   }
   let price = null,
     problem = "";
   if (items.length) try {
-    const base = invoice(items);
+    const saleItems = items.map(({fromPhoto,...line})=>line);
+    const base = invoice(saleItems);
     const discount = form.mode === "pct" ? cents(base.netAmount * Number(form.discount) / 100) / 100 : Number(form.discount);
-    price = invoice(items, discount);
+    price = invoice(saleItems, discount);
     const inventory = dictionary(inv, "id");
     const restored = editing ? moveStock(inventory, original.items, 1, Date.now(), false) : inventory;
     moveStock(restored, price.items, -1);
@@ -12928,6 +13464,7 @@ function BillPage({
   }
   const submit = () => run(async () => {
     try {
+      check(!camera.reading, "Wait for the label or cancel the scan.");
       check(price && !problem, problem || "Add a medicine.");
       check(form.pt.trim(), "Enter the patient name.");
       check(!form.h1 || form.doc.trim() && form.address.trim(), "Enter prescriber name and address.");
@@ -13071,12 +13608,12 @@ function BillPage({
               onChange: e => {
                 setSq(e.target.value);
                 select(0);
-                setScanResult(null);
+                stopVoice(); camera.clear();
               },
               onKeyDown: e => {
                 if (e.key === "Escape") {
                   setSq("");
-                  setScanResult(null);
+                  stopVoice(); camera.clear();
                 }
                 if (["ArrowDown", "ArrowUp"].includes(e.key)) {
                   e.preventDefault();
@@ -13092,34 +13629,8 @@ function BillPage({
             className: "alt",
             onClick: speak,
             children: "Voice"
-          }), _jsx("button", {
-            className: "alt",
-            disabled: scanning,
-            onClick: () => confirm("Send a photo of the medicine pack to the configured OCR service? Exclude names, prescriptions and patient details.") && camRef.current.click(),
-            children: scanning ? "Reading…" : "Scan strip"
-          }), _jsx("button", {
-            className: "alt",
-            disabled: barcodeScanning,
-            onClick: doBarcodeScan,
-            children: "Barcode"
-          }), _jsx("input", {
-            type: "file",
-            hidden: true,
-            accept: "image/*",
-            ref: camRef,
-            onChange: doScan
-          }), _jsx("input", {
-            type: "file",
-            hidden: true,
-            accept: "image/*",
-            capture: "environment",
-            ref: barcodeRef,
-            onChange: handleBarcodeImage
-          })]
-        }), scanResult && _jsx("p", {
-          role: "status",
-          children: scanResult.msg
-        }), norm(sq) && !results.length && _jsx("p", {
+          }), camera.controls]
+        }), camera.preview, norm(sq) && !results.length && _jsx("p", {
           children: "No matching batches."
         }), results.map((m, k) => _jsxs("button", {
           className: "result " + (k === picked ? "selected" : ""),
@@ -13138,6 +13649,7 @@ function BillPage({
           base = Number(it.unitPrice) * Number(it.qty);
         return _jsxs("div", {
           className: "sheet cart",
+          id: "bill-line-"+it.mid+"-"+(it.loose?"unit":"pack"),
           children: [_jsxs("div", {
             className: "line",
             children: [_jsxs("div", {
@@ -13153,6 +13665,10 @@ function BillPage({
               }),
               children: "Remove"
             })]
+          }), it.fromPhoto && _jsx("p", {
+            className:"bill-photo-hint",
+            role:"status",
+            children:"Photo match · Check name, strength, batch, expiry and quantity against the pack."
           }), _jsxs("div", {
             className: "fields qty",
             children: [_jsxs("label", {
@@ -13278,7 +13794,7 @@ function BillPage({
             })]
           }), _jsx("button", {
             onClick: submit,
-            disabled: !price || !!problem || busy,
+            disabled: !price || !!problem || busy || camera.reading,
             children: busy ? "Confirming…" : editing ? "Save changes" : "Generate bill"
           })]
         })]
