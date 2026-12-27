@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>A to Z Pharmacy v3.2.1</title>
+<title>A to Z Pharmacy v3.2.2</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💊</text></svg>">
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
 
@@ -171,7 +171,7 @@ button,input,select{font:inherit}
 @media(max-width:700px){.ds .dsSheet input{font-size:16px}.dsSheet td{padding:6px}.dsSheet td:nth-child(2),.dsSheet th:nth-child(2){left:auto}.dsSheet td{min-width:90px!important}.dsSheet td:nth-child(2){min-width:220px!important}.dsSheet td:first-child,.dsSheet td:last-child{min-width:24px!important}.dsTax{gap:7px}}
 
 </style>
-<meta name="app-version" content="3.2.1">
+<meta name="app-version" content="3.2.2">
 <meta name="photo-bill-reader" content="5">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 </head><body><div id="root"><div style="padding:45px;font:16px sans-serif">Opening A to Z Pharmacy…</div></div>
@@ -1347,51 +1347,87 @@ function auditItem(id, action, details, ts) {
     op: action.endsWith("ADD") ? "create" : action.endsWith("DELETE") ? "delete" : "edit"
   };
 }
+// Historical audit data and staged PDFs can exceed Firebase's single-write
+// limit. Coordinate purchases, sales and stock edits with the Drive worker
+// on one small outlet lease. Publish only the affected rows in one update.
+function changedRecords(before, after, sections) {
+  const updates = {};
+  for(const section of sections) {
+    const a=before[section]||{}, b=after[section]||{};
+    if(a===b)continue;
+    for(const id of new Set([...Object.keys(a),...Object.keys(b)])){
+      if(same(a[id],b[id]))continue;
+      check(id&&!/[.#$/\[\]]/.test(id)&&!(id in Object.prototype),"Check the saved row identifier.");
+      updates[section+"/"+id]=b[id]??null;
+    }
+  }
+  return updates;
+}
+function writeSections(action){
+  switch(action){
+    case "BILL_ADD": case "BILL_EDIT": case "BILL_DELETE": case "BILL_RETURN":
+      return ["inventory","bills","billReturns","voids","h1Register"];
+    case "BILL_IMPORT":return ["bills","voids"];
+    case "DIST_RETURN":return ["inventory","distReturns"];
+    case "PURCH_ADD": case "PURCH_DELETE": case "CSV_PURCH_IMPORT": case "RETURN_ADD": case "RETURN_DELETE":
+      return ["inventory","purchases","reversedImports","returns"];
+    case "RESTORE":return paths;
+    default:return paths.filter(p=>p!=="auditTrail");
+  }
+}
 async function transact(action, details, mutate) {
-  const key = requireOutlet(),
-    ref = db.ref("outlets/" + key),
-    id = "aud" + randomKey(),
-    ts = Date.now();
-  const uid = activeProfile.id;
+  const key=requireOutlet(), profile=activeProfile, start="outlets/"+key;
+  const ref=db.ref(start),lease=db.ref(start+"/stockWriteLease");
+  const token=randomKey(), id="aud"+token, ts=Date.now();
+  const validate=()=>check(requireOutlet()===key&&activeProfile===profile,"The active account or outlet changed.");
+  const available=()=>db.ref(".info/connected").once("value").then(s=>check(s.val()===true,"Reconnect and retry."));
+  let acquired=false,ok=false;
+  const listen=()=>{};
   beginWrite();
-  let ok = false,
-    failed,
-    listener;
-  try {
-    // Keep the complete snapshot synchronized through the last retry.
-    await new Promise((resolve, reject) => {
-      listener = resolve;
-      ref.on("value", listener, reject);
-    });
-    const result = await ref.transaction(current => {
-      try {
-        check(requireOutlet() === key && activeProfile.id === uid, "The active account or outlet changed.");
-        const root = current || {},
-          next = mutate(root);
-        if (next === root) return current;
-        check(next && typeof next === "object", "Invalid change.");
-        const changes = auditDiff(root, next),
-          entry = auditItem(id, action, details, ts);
-        if (changes.length) entry.changes = changes;
-        const audit = {
-          ...next.auditTrail,
-          [id]: entry
-        };
-        return plain({
-          ...next,
-          auditTrail: audit
-        });
-      } catch (err) {
-        failed = err;
-        return undefined;
-      }
-    }, undefined, false);
-    if (failed) throw failed;
-    check(result.committed, "No confirmation from the database.");
-    ok = true;
-    return result.snapshot.val() || {};
-  } finally {
-    if (listener) ref.off("value", listener);
+  try{
+    await available();
+    const offset=Number((await db.ref(".info/serverTimeOffset").once("value")).val())||0;
+    const clock=()=>Date.now()+offset;
+    lease.on("value",listen);
+    validate();
+    const lock=await lease.transaction(cur=>{
+      if(cur&&cur.token!==token&&clock()-Number(cur.at)<120000)return;
+      return {token,at:{".sv":"timestamp"}};
+    },undefined,false);
+    check(lock.committed,"Another counter is saving. Please retry in a moment.");
+    acquired=true;
+    // Read after acquisition. A draft that became stale while its operator
+    // reviewed it must still pass the usual duplicate and quantity checks.
+    const sections=writeSections(action),root={};
+    await Promise.all(sections.map(async part=>{
+      const snap=await db.ref(start+"/"+part).get();
+      if(snap.val()!=null)root[part]=snap.val();
+    }));
+    validate();
+    const next=mutate(root);
+    if(next===root){ok=true;return root}
+    check(next&&typeof next==="object"&&Object.keys(next).every(k=>sections.includes(k)),"Invalid change.");
+    const changes=auditDiff(root,next),entry=auditItem(id,action,details,ts);
+    if(changes.length)entry.changes=changes;
+    const updates=changedRecords(root,next,sections);
+    updates["auditTrail/"+id]=entry;
+    updates.stockWriteLease=null;
+    const payload=plain(updates);
+    check(new Blob([JSON.stringify(payload)]).size<15000000,"Change is too large. Split the import into smaller files.");
+    await available();
+    const current=(await lease.get()).val();
+    check(current?.token===token&&clock()-current.at<60000,"The save timed out. Review the current stock and retry.");
+    validate();
+    await ref.update(payload);
+    acquired=false;
+    ok=true;
+    return {...next,auditTrail:{...next.auditTrail,[id]:entry}};
+  }finally{
+    // Never release another counter's lease after a retry or lost response.
+    if(acquired){
+      try{await lease.transaction(cur=>cur?.token===token?null:undefined,undefined,false)}catch(_){}
+    }
+    lease.off("value",listen);
     endWrite(ok);
   }
 }
@@ -6485,7 +6521,7 @@ function Login({
           fontSize: 13,
           color: "#475569"
         },
-        children: "Authorised staff only \xB7 v3.2.1"
+        children: "Authorised staff only \xB7 v3.2.2"
       })]
     })
   });
