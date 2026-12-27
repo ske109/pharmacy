@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>A to Z Pharmacy v3.1.0</title>
+<title>A to Z Pharmacy v3.2.1</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💊</text></svg>">
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
 
@@ -171,7 +171,7 @@ button,input,select{font:inherit}
 @media(max-width:700px){.ds .dsSheet input{font-size:16px}.dsSheet td{padding:6px}.dsSheet td:nth-child(2),.dsSheet th:nth-child(2){left:auto}.dsSheet td{min-width:90px!important}.dsSheet td:nth-child(2){min-width:220px!important}.dsSheet td:first-child,.dsSheet td:last-child{min-width:24px!important}.dsTax{gap:7px}}
 
 </style>
-<meta name="app-version" content="3.1.0">
+<meta name="app-version" content="3.2.1">
 <meta name="photo-bill-reader" content="5">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 </head><body><div id="root"><div style="padding:45px;font:16px sans-serif">Opening A to Z Pharmacy…</div></div>
@@ -938,6 +938,7 @@ function inPeriod(value, period, from, to, now = Date.now()) {
 function reason(m, now = Date.now(), requireStock = true) {
   if (!m) return "Batch no longer exists";
   if (!norm(m.batch)) return "Missing batch";
+  if (m.purchaseId&&(!(Number(m.mrp)>0)||!supplied(m.gstRate))) return "Check MRP and GST";
   if (!expiryDay(m.expiry)) return "Check expiry";
   if (getDaysToExpiry(m, now) <= 0) return "Expired";
   if (m.quarantined || m.blocked || m.recalled) return "On hold";
@@ -1259,7 +1260,7 @@ const paths = ["inventory", "bills", "purchases", "returns", "billReturns", "rac
 const isManager = u => u?.role === "owner";
 const managerOnly = new Set("purch returns audit profit gst ledger predict distret reports users backup changelog bankSync csvImport csvPurchImport".split(" "));
 // Staff share the Purchases menu, but only get the file review screen.
-const canImportPurchases = u => isManager(u) || (u?.role === "staff" && !!u.id && !u.disabled);
+const canImportPurchases = u => !!u?.id && !u.disabled && (isManager(u) || u.role === "staff");
 const maySee = (u, p) => p === "purch" ? canImportPurchases(u) :
   isManager(u) || !managerOnly.has(p) && (u?.pages || []).includes(p);
 function requireOutlet() {
@@ -1563,7 +1564,7 @@ function checkStockRows(prev, next) {
     if (same(prev[id], item)) continue;
     const m = prev[id];
     if (!m || identity(m) !== identity(item) || Number(m.mrp) !== Number(item.mrp) || rateOf(m.gstRate) !== rateOf(item.gstRate)) {
-      check(isManager(activeProfile), "Ask the owner to approve new products or changes to batch, MRP or tax.");
+      check(isManager(activeProfile), "Use Purchases to add a bill. Direct product settings require an owner account.");
       check(norm(item.name) && norm(item.batch) && expiryDay(item.expiry), "Check the product name, batch and expiry.");
       check(Number.isFinite(+item.mrp) && +item.mrp > 0 && rateOf(item.gstRate) >= 0 && rateOf(item.gstRate) <= 100, "Check MRP and GST for " + item.name);
       check(!item.packQty || Number.isInteger(+item.packQty) && +item.packQty >= 0, "Check units per pack for " + item.name);
@@ -1646,7 +1647,7 @@ function printMarkup(html) {
   win.print();
 }
 function updateBatch(map, item, delta) {
-  const hits = list(map).filter(m => norm(m.name) === norm(item.name) && norm(m.batch) === norm(item.batch) && (!item.expiry || expiryDay(m.expiry) === expiryDay(item.expiry)));
+  const hits = item.inventoryId?[map[item.inventoryId]].filter(Boolean):list(map).filter(m => norm(m.name) === norm(item.name) && norm(m.batch) === norm(item.batch) && (!item.expiry || expiryDay(m.expiry) === expiryDay(item.expiry)));
   check(hits.length === 1, "Verify exact batch and expiry for " + item.name);
   const m = hits[0],
     amount = Number(m.stock || 0) + delta;
@@ -1656,145 +1657,159 @@ function updateBatch(map, item, delta) {
     stock: amount
   };
 }
-async function postPurchase(rev, originalFile = null) {
-  try {
-    const profile = activeProfile;
-    check(canImportPurchases(profile), "Sign in to add a purchase.");
-    if (!isManager(profile)) {
-      const outlet = requireOutlet();
-      check(originalFile && staffBillKind(originalFile) === rev?.kind && ["csv","photo"].includes(rev.kind) &&
-        !rev.cloud && rev.srcType === "distributor-" + rev.kind && rev.srcFile === originalFile.name &&
-        rev.verified === true && rev.importId && rev.digest, "Review a CSV or photo bill before confirming.");
-      const digest = await distDigest(originalFile);
-      const index = Number(rev.importId.slice(digest.length + 1));
-      check(activeProfile === profile && requireOutlet() === outlet && rev.digest === digest &&
-        Number.isSafeInteger(index) && index >= 0 && index < rev.importCount &&
-        rev.importId === digest + "-" + index, "Reopen the original bill in this outlet.");
-      const review = distIssues(rev);
-      check(!review.errors.length, review.errors.join(" "));
+// Posting and Drive verification use the same stock identity and amount rules.
+const supplied = x => x !== undefined && x !== null && String(x).trim() !== "";
+const moneyValue = n => Math.round((Number(n)+1e-9)*100)/100;
+function nonStock(it){
+  return /\b(?:old\s+bill\s+clear(?:ed|ance)?|balance brought forward|previous balance|opening balance|round\s*off|pending bills?)\b/i.test(it.name||"")||
+    /^(?:grand total|net payable|sub[ -]?total|total(?: amount| qty| items)?|cgst|sgst|igst|tax summary)\s*[:.-]?\s*$/i.test((it.name||"").trim());
+}
+function realItems(d){return list(d?.items).filter(it=>!nonStock(it)&&norm(it.name))}
+function valueOfLine(it,layout){
+  if(it.invoiceAmounts&&supplied(it.ptr)&&supplied(it.qty)&&supplied(it.gstRate))return distLineAmount(it);
+  if(supplied(it.sourceAmount)&&(!supplied(it.ptr)||!supplied(it.qty)||!supplied(it.gstRate)))return moneyValue(+it.sourceAmount*(layout==="sg"?1+(+it.gstRate||0)/100:1));
+  if(!supplied(it.ptr)||!supplied(it.qty))return supplied(it.amount)?Number(it.amount):0;
+  return purchCalcAmt(it);
+}
+function reviewPurchase(d,stock=[],outlet=""){
+  const errors=[],warnings=[...(d.notes||[])],items=realItems(d);
+  if(!items.length)errors.push("Include at least one product from the invoice.");
+  if(list(d.items).some(x=>!nonStock(x)&&!norm(x.name)&&(+x.qty||+x.freeQty||+x.sourceAmount)))errors.push("Check the unnamed item or remove the extra row.");
+  if(supplied(d.date)&&(!realDay(d.date)||d.date>dayIST()))errors.push("Check the invoice date.");
+  if(d.expectedOutlet&&outlet&&outlet!==d.expectedOutlet)errors.push("Check the bill outlet before adding stock.");
+  // Blank fields stay absent. Receiving is separate from permission to sell.
+  // In particular a missing quantity must never silently become one unit.
+  const missing=[],uncounted=[],incompletePrice=[];
+  let sumPaise=0;
+  items.forEach((it,i)=>{
+    const bad=[];
+    for(const k of ["qty","packQty","freeQty","mrp","ptr","discPct","gstRate","schemePct","sourceAmount"]){
+      if(!supplied(it[k]))continue;
+      const n=Number(it[k]);
+      if(!Number.isFinite(n)||n<0||(["qty","freeQty","packQty"].includes(k)&&!Number.isSafeInteger(n))||
+         (["discPct","gstRate","schemePct"].includes(k)&&n>100))bad.push(k);
     }
-    check(rev?.items?.length, "Add items first.");
-    const clearanceRows = rev.items.filter(it => photoNonStock(rev,it));
-    const purchaseRows = rev.items.filter(it => !photoNonStock(rev,it));
-    check(purchaseRows.length, "Add at least one purchase item.");
-    const id = mkId(),
-      items = purchaseRows.map(it => {
-        const qty = Number(it.qty),
-          freeQty = Number(it.freeQty || 0);
-        check(norm(it.name) && norm(it.batch) && expiryDay(it.expiry) && Number.isInteger(qty) && qty > 0 && Number.isInteger(freeQty) && freeQty >= 0, "Check purchase name, lot, expiry and quantity on " + it.name);
-        const line = {
-          ...it,
-          qty,
-          freeQty,
-          gstRate: rateOf(it.gstRate),
-          mrp: Number(it.mrp),
-          ptr: Number(it.ptr || 0)
-        };
-        check([line.mrp, line.ptr].every(Number.isFinite) && [line.discPct ?? 0, line.schemePct ?? 0, line.gstRate].every(n => Number(n) >= 0 && Number(n) <= 100) && line.mrp > 0 && line.ptr >= 0, "Check tax and prices on " + it.name);
-        return {
-          ...line,
-          amount: purchCalcAmt(line)
-        };
-      });
-    const pur = {
-      id,
-      items,
-      invoiceNo: rev.invoiceNo || "",
-      supplier: rev.supplier || "",
-      date: rev.date || dayIST(),
-      entryDate: new Date().toISOString(),
-      sourceType: rev.srcType || "manual",
-      sourceFile: rev.srcFile || "",
-      netAmount: items.reduce((s, i) => s + cents(i.amount), 0) / 100
-    };
-    check(realDay(dayIST(pur.date)) && pur.invoiceNo.trim() && pur.supplier.trim(), "Check the invoice date, invoice number and supplier.");
-    if (rev.photoLayout) {
-      check(!rev.expectedOutlet || rev.expectedOutlet === requireOutlet(), "Check the outlet on the invoice.");
-      pur.photoLayout = true;
-      if (clearanceRows.length) pur.nonStockRows = clearanceRows.map(it => ({
-        name: it.name, hsn: it.hsn || "", pack: it.pack || "", freeQty: Number(it.freeQty || 0),
-        qty: "", mrp: 0, ptr: 0, amount: 0
-      }));
-      for (const k of ["printedQty", "printedCount", "expectedOutlet"]) if (rev[k] != null) pur[k] = rev[k];
+    if(supplied(it.expiry)&&!expiryDay(it.expiry))bad.push("invalid expiry");
+    else if(expiryDay(it.expiry)&&expiryDay(it.expiry)<dayIST())warnings.push("Row "+(i+1)+" has an expired lot. It stays blocked for sale.");
+    if(!norm(it.batch)||!expiryDay(it.expiry)||!(+it.mrp>0)||!supplied(it.gstRate))missing.push(i+1);
+    if(!supplied(it.qty)&&!Number(it.freeQty))uncounted.push(i+1);
+    if(!supplied(it.ptr)||!supplied(it.gstRate))incompletePrice.push(i+1);
+    if(+it.ptr>+it.mrp&&+it.mrp>0)warnings.push("Check PTR against MRP on row "+(i+1)+".");
+    if(norm(it.batch)&&expiryDay(it.expiry)&&stock.some(m=>norm(m.name)===norm(it.name)&&norm(m.batch)===norm(it.batch)&&(expiryDay(m.expiry)!==expiryDay(it.expiry)||(it.packQty&&m.packQty&&+m.packQty!==+it.packQty))))warnings.push("Different lot details on line "+(i+1)+". Check the pack and expiry. A separate conflicting lot will be held for review.");
+    const gross=valueOfLine(it,d.layout);sumPaise+=cents(gross);
+    if(!Number.isFinite(gross)||gross<0)bad.push("amount");
+    if((d.photoLayout||d.verifiedDrive)&&supplied(it.sourceAmount)&&supplied(it.ptr)&&supplied(it.qty)&&supplied(it.gstRate)&&
+      Math.abs(cents(it.sourceAmount)-cents(d.layout==="sg"?billSplit(it).base:gross))>1)bad.push("printed amount and calculation disagree");
+    if(d.layout==="vinayaka"&&supplied(it.sourceTax)&&supplied(it.gstRate)&&supplied(it.ptr)&&supplied(it.qty)&&Math.abs(cents(it.sourceTax)-cents(billSplit(it).cg+billSplit(it).sg))>1)bad.push("printed GST");
+    if(bad.length)errors.push("Line "+(i+1)+" · "+bad.join(", "));
+  });
+  if(missing.length)warnings.push("Missing batch, expiry, MRP or GST on "+missing.length+" row(s). You can save now. Items with incomplete sale details stay in inventory until updated.");
+  if(uncounted.length)warnings.push("No quantity on row(s) "+uncounted.join(", ")+". They will add zero units. Enter any visible quantity now.");
+  if(!norm(d.invoiceNo)||!norm(d.supplier))warnings.push("Incomplete invoice ID. Check for earlier purchases before submitting.");
+  const printed=d.total??d.printedTotal,qty=items.reduce((n,x)=>n+(+x.qty||0)+(+x.freeQty||0),0);
+  if(+d.printedCount&&![items.length,list(d.items).length].includes(+d.printedCount))errors.push("Check the printed item count.");
+  if(+d.printedQty&&!uncounted.length&&![qty,items.reduce((n,x)=>n+(+x.qty||0),0)].includes(+d.printedQty))errors.push("Compare the printed quantity with billed and free units.");
+  if(supplied(printed)&&(!Number.isFinite(+printed)||+printed<0))errors.push("Check the printed total.");
+  const diff=supplied(printed)?cents(printed)-sumPaise:0;
+  let adjustment=0;
+  if(diff){
+    if(incompletePrice.length||uncounted.length)warnings.push("Some prices, tax or quantities are missing. The printed total will be kept.");
+    else if((d.layout==="vardhman"||d.photoLayout||d.verifiedDrive)&&Math.abs(diff)<=50)adjustment=diff/100;
+    else if(d.photoLayout||d.layout==="vardhman"||d.verifiedDrive)errors.push("Invoice total differs from the sum of the items. Compare the original.");
+    else warnings.push("Check the difference between the printed and calculated totals.");
+  }
+  const sum=supplied(printed)&&(incompletePrice.length||uncounted.length)?Number(printed):moneyValue(sumPaise/100+adjustment);
+  return {errors,warnings,sum,adjustment};
+}
+function purchaseData(rev,id,outlet,actor,now){
+  const review=reviewPurchase(rev,[],outlet);
+  check(!review.errors.length,review.errors.join(" "));
+  const items=realItems(rev).map(r=>{
+    const line={name:String(r.name).trim()};
+    for(const k of ["manufacturer","hsn","batch","expiry","pack","rack","strength","form"])if(supplied(r[k]))line[k]=String(r[k]).trim();
+    for(const k of ["qty","freeQty","mrp","ptr","packQty","gstRate","discPct","schemePct","sourceAmount","sourceTax","pkg"])if(supplied(r[k]))line[k]=Number(r[k]);
+    if(r.invoiceAmounts&&supplied(line.qty)&&supplied(line.ptr)&&supplied(line.gstRate)){
+      const a={};
+      for(const k of ["base","cg","sg","ig","tcs"]){a[k]=Number(r.invoiceAmounts[k]||0);check(Number.isFinite(a[k])&&a[k]>=0,"Check the printed taxes.")}
+      line.invoiceAmounts=a;
     }
-    if (rev.layout === "vardhman" || rev.photoLayout) {
-      pur.layout = rev.layout;
-      pur.roundOff = distRounded(items, rev.total);
-      pur.netAmount = (cents(pur.netAmount) + cents(pur.roundOff)) / 100;
-      if (rev.total !== "" && rev.total != null) pur.printedTotal = Number(rev.total);
-      check(pur.printedTotal == null || cents(pur.netAmount) === cents(pur.printedTotal), "Review the invoice total before posting.");
+    line.amount=valueOfLine(r,rev.layout);
+    return line;
+  });
+  const p={id,items,supplier:String(rev.supplier||"").trim(),invoiceNo:String(rev.invoiceNo||"").trim(),
+    date:rev.date||"",entryDate:now,sourceType:rev.srcType||"manual",sourceFile:rev.srcFile||"",netAmount:review.sum,addedBy:actor};
+  if(rev.layout)p.layout=rev.layout;
+  if(rev.photoLayout)p.photoLayout=true;
+  if(review.adjustment)p.roundOff=review.adjustment;
+  if(supplied(rev.total))p.printedTotal=Number(rev.total);
+  if(rev.importId){
+    p.importId=rev.importId;p.importCount=rev.importCount||1;p.sourceKey=rev.sourceKey||distIdentity(p);
+  }
+  if(rev.driveId)p.driveId=rev.driveId;
+  return p;
+}
+function addPurchaseToOutlet(root,original,keys){
+  if(original.sourceType==="drive-verified"&&root.reversedImports?.[original.importId])throw Error("This file was reversed by an owner. Review before re-entering.");
+  // Check the current transaction snapshot, not just the UI list. Two
+  // counters may confirm the same invoice while one is still uploading.
+  const duplicate=distDuplicate(root.purchases,original);
+  if(duplicate)throw Error(distDuplicateText(duplicate));
+  const inventory={...root.inventory},p={...original,items:original.items.map(it=>({...it}))};
+  check(!root.purchases?.[p.id],"Purchase ID already used.");
+  p.items.forEach((it,i)=>{
+    // A missing batch or expiry is never a wildcard for a known batch.
+    const candidates=norm(it.batch)&&expiryDay(it.expiry)?list(inventory).filter(m=>
+      norm(m.name)===norm(it.name)&&norm(m.batch)===norm(it.batch)&&expiryDay(m.expiry)===expiryDay(it.expiry)&&
+      (it.packQty&&m.packQty?+m.packQty===+it.packQty:(!it.pack||!m.pack||norm(it.pack)===norm(m.pack)))):[];
+    const found=candidates.length===1?candidates[0]:null;
+    const conflict=norm(it.batch)&&expiryDay(it.expiry)&&list(inventory).some(m=>norm(m.name)===norm(it.name)&&norm(m.batch)===norm(it.batch)&&m.id!==found?.id);
+    if(conflict&&p.sourceType==="drive-verified")throw Error("Check conflicting batch details for "+it.name+" before automatic posting.");
+    const key=found?.id||keys[i][0],n=it.receivedQty??(Number(it.qty||0)+Number(it.freeQty||0));
+    check(found||!inventory[key],"Stock ID already used.");
+    it.inventoryId=key;
+    const m={...found,id:key,uid:found?.uid||keys[i][1],name:it.name,batch:it.batch||"",expiry:it.expiry||"",
+      stock:Number(found?.stock||0)+n,purchaseId:p.id,addedFrom:p.sourceType};
+    for(const k of ["manufacturer","hsn","pack","rack","mrp","ptr","gstRate","strength","form"])if(supplied(it[k]))m[k]=it[k];
+    if(conflict&&!found){m.blocked=true;m.holdReason="Verify conflicting lot details"}
+    if(it.packQty>0&&(!found||!Number(found.stock)||+found.packQty===it.packQty))m.packQty=it.packQty;
+    if(p.supplier)m.distributor=p.supplier;
+    m.purchaseDistributor=p.supplier;m.purchaseBillNo=p.invoiceNo;m.purchaseDate=p.date;
+    if(supplied(it.ptr)){
+      m.purchDiscPct=Number(it.discPct||0);m.purchSchemePct=Number(it.schemePct||0);
+      m.purchFreeRatio=n?Number(it.qty||0)/n:1;
     }
-    if (rev.importId) {
-      check(rev.verified, "Review the original invoice before confirming.");
-      pur.importId = rev.importId;
-      pur.importCount = rev.importCount;
-      pur.sourceKey = rev.sourceKey || distIdentity(pur);
-      if (rev.total !== "" && rev.total != null) pur.printedTotal = Number(rev.total);
+    if(n&&(supplied(it.ptr)||supplied(it.sourceAmount)))m.unitCost=moneyValue(it.amount/n);
+    inventory[key]=m;
+  });
+  return {...root,inventory,purchases:{...root.purchases,[p.id]:p}};
+}
+// The private service alone posts verified Drive files. Browser submissions
+// use the signed-in outlet and the operator's explicit confirmation.
+async function postPurchase(rev,originalFile=null){
+  try{
+    const profile=activeProfile,outlet=requireOutlet();
+    check(canImportPurchases(profile),"Sign in to add a purchase.");
+    // Staff receive stock without an approval queue. They must still present
+    // the original file and a confirmed draft from their own outlet.
+    if(!isManager(profile)){
+      check(originalFile&&staffBillKind(originalFile)===rev.kind&&["csv","photo","pdf"].includes(rev.kind)&&!rev.cloud&&
+        rev.srcType==="distributor-"+rev.kind&&rev.srcFile===originalFile.name&&rev.verified&&rev.digest,"Review the original bill before submitting.");
+      const hash=await distDigest(originalFile),index=Number(rev.importId?.slice(hash.length+1));
+      check(hash===rev.digest&&Number.isSafeInteger(index)&&index>=0&&index<rev.importCount&&rev.importId===hash+"-"+index,"Reopen the original file.");
     }
-    const keys = items.map(() => [mkId(), mkUID()]);
-    await transact("PURCH_ADD", pur.invoiceNo + " • " + pur.supplier, root => {
-      check(activeProfile === profile && canImportPurchases(profile), "Account changed. Reopen the bill.");
-      const duplicate = distDuplicate(root.purchases, pur);
-      if (duplicate) throw Error(distDuplicateText(duplicate));
-      if (pur.importId || pur.layout === "vardhman") {
-        const {
-          errors
-        } = distIssues(pur, list(root.inventory));
-        check(!errors.length, errors.join(" "));
-      }
-      const inventory = {
-        ...root.inventory
-      };
-      items.forEach((it, i) => {
-        const sameMed = list(inventory).filter(m => norm(m.name) === norm(it.name)),
-          hits = sameMed.filter(m => norm(m.batch) === norm(it.batch));
-        const units = it.qty + it.freeQty,
-          found = hits[0];
-        check(hits.length <= 1 && (!found || expiryDay(it.expiry) === expiryDay(found.expiry) && (!it.packQty || !found.packQty || Number(it.packQty) === Number(found.packQty))), "Conflicting lot details on " + it.name);
-        const key = found?.id || keys[i][0];
-        inventory[key] = {
-          ...found,
-          id: key,
-          uid: found?.uid || keys[i][1],
-          name: it.name,
-          manufacturer: it.manufacturer || found?.manufacturer || "",
-          hsn: it.hsn || found?.hsn || "300490",
-          batch: it.batch,
-          expiry: it.expiry,
-          pack: it.pack || found?.pack || "",
-          mrp: it.mrp,
-          ptr: it.ptr,
-          stock: Number(found?.stock || 0) + units,
-          gstRate: it.gstRate,
-          rack: found?.rack || it.rack || sameMed.find(m => m.rack)?.rack || "",
-          packQty: it.packQty || found?.packQty || 0,
-          distributor: pur.supplier,
-          purchaseBillNo: pur.invoiceNo,
-          purchaseDistributor: pur.supplier,
-          purchaseDate: pur.date,
-          purchaseId: pur.id,
-          purchDiscPct: it.discPct || 0,
-          purchSchemePct: it.schemePct || 0,
-          purchFreeRatio: it.qty / units,
-          unitCost: cents(it.amount / units) / 100,
-          addedFrom: pur.sourceType
-        };
-      });
-      return {
-        ...root,
-        inventory,
-        purchases: {
-          ...root.purchases,
-          [id]: pur
-        }
-      };
+    check(profile===activeProfile&&outlet===requireOutlet(),"Account or outlet changed.");
+    if(rev.importId)check(rev.verified,"Check the bill before confirming.");
+    check(!rev.verifiedDrive&&rev.srcType!=="drive-verified","Use the cloud service for verified Drive files.");
+    const p=purchaseData(rev,mkId(),outlet,profile.id,new Date().toISOString());
+    const keys=p.items.map(()=>[mkId(),mkUID()]);
+    await transact("PURCH_ADD",(p.invoiceNo||p.sourceFile||p.id)+" • "+p.supplier,root=>{
+      check(activeProfile===profile&&canImportPurchases(profile)&&requireOutlet()===outlet,"Account or outlet changed.");
+      return addPurchaseToOutlet(root,p,keys);
     });
     return true;
-  } catch (e) {
-    warnWrite(e);
-    return false;
-  }
+  }catch(e){warnWrite(e);return false}
 }
+
 async function undoPurchase(id) {
   try {
     check(isManager(activeProfile), "Only the owner may reverse purchases.");
@@ -1807,12 +1822,11 @@ async function undoPurchase(id) {
         },
         p = purchases[id];
       check(p && !list(root.returns).some(r => r.purchaseId === id), "Review the purchase and its returns first.");
-      p.items.forEach(i => updateBatch(inventory, i, -(Number(i.qty) + Number(i.freeQty || 0))));
+      p.items.forEach(i => updateBatch(inventory, i, -(i.receivedQty??(Number(i.qty||0) + Number(i.freeQty || 0)))));
       delete purchases[id];
       return {
-        ...root,
-        inventory,
-        purchases
+        ...root,inventory,purchases,
+        ...(p.importId?{reversedImports:{...root.reversedImports,[p.importId]:true}}:{})
       };
     });
   } catch (e) {
@@ -1834,11 +1848,13 @@ function supplierReturn(root, record, cancel) {
   }
   for (const item of record.items) {
     const match = x => norm(x.name) === norm(item.name) && norm(x.batch) === norm(item.batch);
-    const purchased = p.items.filter(match).reduce((s, x) => s + Number(x.qty), 0);
+    const purchased = p.items.filter(match).reduce((s, x) => s + Number(x.qty||0), 0);
     const returned = list(returns).filter(r => r.purchaseId === record.purchaseId).flatMap(r => r.items).filter(match).reduce((s, x) => s + Number(x.returnQty), 0);
     const all = record.items.filter(match).reduce((s, x) => s + Number(x.returnQty), 0);
     check(Number.isSafeInteger(Number(item.returnQty)) && Number(item.returnQty) > 0 && (cancel || all + returned <= purchased), "Return exceeds the original quantity for " + item.name);
-    updateBatch(inventory, item, (cancel ? 1 : -1) * Number(item.returnQty));
+    const purchaseMatches=p.items.filter(match);
+    const target=purchaseMatches.find(x=>x.inventoryId&&x.inventoryId===item.inventoryId)||(purchaseMatches.length===1?purchaseMatches[0]:null);
+    updateBatch(inventory, {...item,inventoryId:target?.inventoryId||""}, (cancel ? 1 : -1) * Number(item.returnQty));
   }
   if (!cancel) returns[record.id] = record;
   return {
@@ -1894,7 +1910,7 @@ function isLowStock(m) {
 var _currentOutlet = localStorage.getItem("currentOutlet") || "outlet2";
 function getOutletPath(path) {
   // Paths that are outlet-specific
-  var outletPaths = ["h1Register", "voids", "inventory", "bills", "purchases", "returns", "billReturns", "racks", "audits", "customers", "ledger", "sessions", "auditTrail", "distReturns", "custPayments"];
+  var outletPaths = ["driveSync", "h1Register", "voids", "inventory", "bills", "purchases", "returns", "billReturns", "racks", "audits", "customers", "ledger", "sessions", "auditTrail", "distReturns", "custPayments"];
   var root = path.split("/")[0];
   if (outletPaths.indexOf(root) >= 0) return "outlets/" + _currentOutlet + "/" + path;
   return path; // global paths (users, etc)
@@ -2658,31 +2674,39 @@ function csvToItems(rows) {
   const h = rows[0].map(x => x.toLowerCase().trim());
   const ix = n => h.findIndex(x => x.includes(n));
   const items = [],
-    sup = rows[1] && rows[1][ix("seller name")] || rows[1] && rows[1][ix("seller")] || "Unknown",
+    sup = rows[1] && rows[1][ix("seller name")] || rows[1] && rows[1][ix("seller")] || "",
     inv = rows[1] && rows[1][ix("invoice")] || "",
     dt = rows[1] && rows[1][ix("date")] || "";
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
-    if (!r || r.length < 5) continue;
+    if (!r || r.length < 5 || nonStock({name:r[ix("description")]})) continue;
     const g = n => r[ix(n)] || "",
-      gn = n => parseFloat(r[ix(n)]) || 0;
+      gn = n => distNumber(r[ix(n)]);
+    const cg=distNumber(r[h.indexOf("cgst %")]),sg=distNumber(r[h.indexOf("sgst %")]),ig=distNumber(r[h.indexOf("igst %")]);
+    const net=distNumber(r[h.indexOf("linetotalwithouttcsit")]);
     items.push({
       name: g("description") || g("name"),
       manufacturer: g("mfg"),
-      hsn: g("hsn") || "300490",
+      hsn: g("hsn"),
       batch: g("batch"),
       expiry: g("expiry"),
       pack: g("pkg") || g("pack"),
       mrp: gn("mrp"),
       qty: gn("qty"),
       ptr: gn("ptr"),
-      gstRate: gn("cgst") ? gn("cgst") * 2 : 5,
+      gstRate: ig>0?ig:cg!==""&&sg!==""?cg+sg:"",
       rack: "",
       packQty: gn("pkg") || gn("pack") || 0,
       discPct: gn("disc"),
       schemePct: gn("scheme") || gn("schemepct") || 0,
       freeQty: gn("free") || gn("freeqty") || gn("freeq") || 0,
-      amount: gn("linetotal") || 0
+      amount: net!==""?net:gn("linetotal"),
+      ...(()=>{
+        const gross=net!==""?net:gn("linetotal");
+        if(gross==="")return {};
+        const tax=["cgst","sgst","igst"].map(k=>distNumber(r[h.indexOf(k)],0));
+        return {invoiceAmounts:{base:moneyValue(gross-tax.reduce((x,y)=>x+y,0)),cg:tax[0],sg:tax[1],ig:tax[2],tcs:0}};
+      })()
     });
   }
   return {
@@ -6461,7 +6485,7 @@ function Login({
           fontSize: 13,
           color: "#475569"
         },
-        children: "Authorised staff only \xB7 v3.1.0"
+        children: "Authorised staff only \xB7 v3.2.1"
       })]
     })
   });
@@ -7172,6 +7196,7 @@ const distColumns = {
   gstRate: "gst|gst rate|gst %|gst pct|gst rate %|gst percent|gstpercentage|tax %|tax rate|igst %|igst rate|gst per|tax percentage|gstrate",
   cg: "cgst %|cgst rate|cgst rate %|cgst per|cgst pct",
   sg: "sgst %|sgst rate|sgst rate %|sgst per|sgst pct",
+  sourceAmount:"amount|line total|net value|net amount|item total|line amount",
   total: "invoice total|invoice amount|bill total|grand total|invoice value|net payable|bill amount"
 };
 const distNorm = x => norm(x).replace(/[*_().:#/\-]+/g, " ").replace(/%/g, " % ").replace(/\s+/g, " ").trim();
@@ -7285,7 +7310,7 @@ function distRow(d = {}) {
     sg = distNumber(d.sg);
   let gst = distNumber(d.gstRate);
   if (gst === "" && cg !== "" && sg !== "") gst = cg + sg;
-  if (gst === "" && cg !== "" && d.sg === undefined && d.gstRate === undefined) gst = 2 * cg;
+
   const q = text("qty").match(/^(\d+)\s*\+\s*(\d+)$/);
   const pack = text("pack"),
     pcs = pack.match(/^(\d+)\s*(?:tabs?|tablets?|caps?|capsules?|pcs|pieces|units?)$/i);
@@ -7296,19 +7321,19 @@ function distRow(d = {}) {
     manufacturer: text("manufacturer"),
     hsn: text("hsn"),
     pack,
-    packQty: distNumber(d.packQty, pcs ? +pcs[1] : 0),
+    packQty: distNumber(d.packQty, pcs ? +pcs[1] : ""),
     qty: distNumber(q ? q[1] : d.qty),
-    freeQty: distNumber(d.freeQty, q ? +q[2] : 0),
+    freeQty: distNumber(d.freeQty, q ? +q[2] : ""),
     mrp: distNumber(d.mrp),
     ptr: distNumber(d.ptr),
-    discPct: distNumber(d.discPct, 0),
-    schemePct: distNumber(d.schemePct, 0),
-    gstRate: gst
+    discPct: distNumber(d.discPct),
+    schemePct: distNumber(d.schemePct),
+    gstRate: gst,sourceAmount:distNumber(d.sourceAmount)
   };
 }
 function distHeader(row) {
   const a = row.map(distCol);
-  return a.includes("name") && a.filter(s => ["qty", "batch", "mrp", "expiry", "ptr"].includes(s)).length >= 2;
+  return a.includes("name") && a.filter(s => ["qty", "batch", "mrp", "expiry", "ptr","freeQty"].includes(s)).length >= 1;
 }
 function distCells(text, sep) {
   let quoted = false,
@@ -7359,7 +7384,7 @@ function distGroup(rows, meta = {}, strict = false) {
       header = row.map(distCol);
       const fields = header.filter(Boolean);
       if (new Set(fields).size < fields.length) issues.add("Some columns repeat. Check the selected values.");
-      if (header.includes("cg") && !header.includes("sg") && !header.includes("gstRate")) issues.add("GST was estimated as twice CGST. Confirm the rate.");
+      if (header.includes("cg") && !header.includes("sg") && !header.includes("gstRate")) issues.add("Only CGST was supplied. Check the total GST if available.");
       if (row.some(c => /^(?:discount|disc|dis|scheme|scm) (?:amt|amount|rs)$|^scheme$/i.test(distNorm(c)))) issues.add("Review scheme and discount percentages against the original.");
       continue;
     }
@@ -7387,7 +7412,7 @@ function distGroup(rows, meta = {}, strict = false) {
     });
     const draft = groups.get(key);
     if (d.date && distDay(d.date) !== draft.date) issues.add("Check inconsistent or incomplete invoice dates.");
-    draft.items.push(distRow(d));
+    if(!nonStock(d))draft.items.push(distRow(d));
     prev = draft;
   }
   if (lost) issues.add(lost + " possible rows could not be assigned. Check for missing items.");
@@ -7418,86 +7443,7 @@ function distCSV(text) {
   }
   throw Error("Could not identify item columns. Use the CSV template or import the original bill.");
 }
-function distIssues(d, stock = []) {
-  const errors = [],
-    warnings = [...(d.notes || [])];
-  if (!norm(d.supplier) || norm(d.supplier) === "unknown") errors.push("Enter the supplier printed on the bill.");
-  if (!norm(d.invoiceNo)) errors.push("Enter the invoice number.");
-  if (!realDay(d.date) || d.date > dayIST()) errors.push("Check the invoice date.");
-  if (!d.items.some(it=>!photoNonStock(d,it))) errors.push("Add at least one purchase line.");
-  const seen = new Map();
-  const index = new Map();
-  for (const m of stock) {
-    const k = JSON.stringify([norm(m.name), norm(m.batch)]);
-    index.set(k, index.has(k) ? null : m);
-  }
-  d.items.forEach((it, i) => {
-    if (photoNonStock(d,it)) return;
-    const bad = [];
-    if (!norm(it.name)) bad.push("medicine");
-    if (!norm(it.batch)) bad.push("batch");
-    if (!expiryDay(it.expiry)) bad.push("expiry");else if (expiryDay(it.expiry) < dayIST()) bad.push("expired batch");
-    const nums = ["qty", "freeQty", "packQty", "mrp", "ptr", "discPct", "schemePct", "gstRate"];
-    for (const k of nums) {
-      if (d.photoLayout && d.layout === "sg" && ["discPct","schemePct","freeQty"].includes(k) && it[k] === "") continue;
-      const x = Number(it[k]);
-      if (it[k] == null || String(it[k]).trim() === "" || !Number.isFinite(x) || x < 0 || ["qty", "packQty", "freeQty"].includes(k) && !Number.isSafeInteger(x) || ["qty", "mrp", "ptr"].includes(k) && x <= 0 || ["discPct", "schemePct", "gstRate"].includes(k) && x > 100) bad.push({
-        qty: "quantity",
-        freeQty: "free",
-        packQty: "pack size",
-        mrp: "MRP",
-        ptr: "PTR",
-        discPct: "discount",
-        schemePct: "scheme",
-        gstRate: "GST"
-      }[k]);
-    }
-    if (+it.ptr > +it.mrp) bad.push("PTR exceeds MRP");
-    const k = JSON.stringify([norm(it.name), norm(it.batch)]),
-      m = index.get(k);
-    if (m === null) bad.push("multiple matching stock records");
-    if (m && (expiryDay(it.expiry) !== expiryDay(m.expiry) || +it.packQty && +m.packQty && +it.packQty !== +m.packQty)) bad.push("lot details conflict with stock");
-    if (m && (+m.mrp !== +it.mrp || +m.gstRate !== +it.gstRate)) warnings.push("Line " + (i + 1) + " changes an existing MRP or GST rate.");
-    if (seen.has(k)) bad.push("same medicine and batch as line " + seen.get(k) + ". Combine the quantities");
-    seen.set(k, i + 1);
-    if (bad.length) errors.push("Line " + (i + 1) + " · " + bad.join(", "));
-  });
-  const sum = d.items.reduce((s, it) => s + cents(purchCalcAmt(it)), 0) / 100;
-  if (!Number.isFinite(sum) || sum <= 0) errors.push("Check the purchase total.");
-  const printed = d.total ?? d.printedTotal;
-  if (d.photoLayout) {
-    if (!(+printed > 0)) errors.push("Enter the printed grand total.");
-    if (d.expectedOutlet && d.expectedOutlet !== getCurrentOutlet()) errors.push("This appears to be billed to " + OUTLETS[d.expectedOutlet]?.shortName + ". Switch outlets and reopen the photo, or correct the bill location if it was misread.");
-    if (d.printedCount && +d.printedCount !== d.items.length + (d.nonStockRows?.length || 0)) errors.push("Item count differs from the printed count.");
-    if (d.printedQty && +d.printedQty !== d.items.reduce((n, t) => photoNonStock(d,t) ? n : n + Number(t.qty || 0) + Number(t.freeQty || 0), 0)) errors.push("Check billed and free quantities against the printed quantity.");
-    d.items.forEach((it, i) => {
-      if (photoNonStock(d,it)) return;
-      const amt = it.sourceAmount;
-      if (d.layout === "vinayaka" && it.sourceTax != null && it.sourceTax !== "" && Math.abs(cents(it.sourceTax)-cents(billSplit(it).cg+billSplit(it).sg))>1)
-        errors.push("Line " + (i+1) + " · verify the printed GST value.");
-      if (d.layout === "sg" && (d.kind==="photo" || d.sourceType==="distributor-photo") && (+it.pkg !== 1 || +it.packQty !== 1)) errors.push("Line " + (i+1) + " · check PKG.");
-      const expected = d.layout === "sg" ? billSplit(it).base : billPrice(it);
-      if (amt !== "" && amt != null && Math.abs(cents(amt) - cents(expected)) > 1) errors.push("Line " + (i + 1) + " · check the printed amount and PTR.");
-      if (Math.abs(cents(billPrice({
-        ...it,
-        invoiceAmounts: null
-      })) - cents(billPrice(it))) > 1) errors.push("Line " + (i + 1) + " · check tax and discount.");
-      if (/old\s*bill\s*clear/i.test(it.name)) errors.push("Check the old bill clearance line for a nonzero amount, rate or quantity.");
-    });
-  }
-  const adjustment = d.layout === "vardhman" || d.photoLayout ? distRounded(d.items, printed) : 0;
-  if (String(printed ?? "").trim() !== "" && (!Number.isFinite(+printed) || +printed <= 0)) errors.push("Check printed total.");else if (String(printed ?? "").trim() !== "" && cents(sum) !== cents(printed) && !adjustment) {
-    const message = "Printed total ₹" + f2(printed) + " and calculated items ₹" + f2(sum) + " differ. Check discounts, taxes and missing rows.";
-    if (d.layout === "vardhman" || d.photoLayout) errors.push(message);else warnings.push(message);
-  }
-  return {
-    errors,
-    warnings,
-    sum: (cents(sum) + cents(adjustment)) / 100,
-    adjustment
-  };
-}
-
+function distIssues(d,stock=[]){return reviewPurchase(d,stock,getCurrentOutlet())}
 // Match the declared Vardhman layout without interpreting the buyer as a seller.
 function distSupplierName(s) {
   const key = norm(s).replace(/\./g, "").replace(/\s+/g, " ").trim();
@@ -7599,7 +7545,7 @@ function distVardhman(rows, idx) {
       if (Math.abs(base - item.ptr * item.qty * (1 - item.discPct / 100) * (1 - item.schemePct / 100)) > .05) msg("Printed taxable value differs from the PTR calculation.");
     }
     if (n("halfp", 0)) msg("Check half-pack billing.");
-    draft.items.push(item);
+    if(!nonStock(item))draft.items.push(item);
   });
   return [...map.values()];
 }
@@ -7631,7 +7577,7 @@ function distCSVtype(rows, pos) {
         date: distDay(v.date),
         layout: "udaan",
         notes: ["Udaan · Using the existing purchase importer."],
-        total: v.items.reduce((s, x) => s + cents(x.amount), 0) / 100
+        total: v.items.every(i=>supplied(i.amount))?v.items.reduce((s, x) => s + cents(x.amount), 0) / 100:""
       };
     });
   }
@@ -7648,7 +7594,7 @@ function distVardhmanText(text) {
 const billProfiles={
   mahadev:{supplier:"Mahadev Enterprise",ptr:"Rate",help:"Check the printed batch and expiry. Confirm the selling unit for each pack."},
   sg:{supplier:"S G Marketing",ptr:"Rate",help:"S G Marketing uses one unit per package. Blank Free and Disc cells stay blank. Printed line amounts exclude GST; invoice totals are checked separately."},
-  vinayaka:{supplier:"Sree Vinayaka Enterprises",ptr:"Rate",help:"The quantity and right-hand amount columns are independently checked. Numeric batches are read from the Batch column. Blank expiry stays blank; verify it from the pack if applicable. Clearance lines are shown and exported separately from stock quantities."},
+  vinayaka:{supplier:"Sree Vinayaka Enterprises",ptr:"Rate",help:"The quantity and right-hand amount columns are independently checked. Numeric batches are read from the Batch column. Blank expiry stays blank; verify it from the pack if applicable. Clearance lines are excluded from the purchase."},
   vardhman:{supplier:"Vardhman",ptr:"Trade Price",help:"Compare the billed and free quantities. A CSV for this invoice uses the same duplicate check."}
 }
 const billCols=[
@@ -8436,7 +8382,7 @@ function preparePhotoDraft(d,form=""){
   d.supplier=billProfiles[layout].supplier
   d.photoLayout=true
   if(!d.expectedOutlet)d.expectedOutlet=billOutlet(d.rawText||"")
-  if(!d.items.length)d.items.push(distRow())
+  if(!d.items.length)throw Error("No purchase items found. Check the original.")
   d.items.forEach(it=>{
     if(layout==="sg"){
       it.pkg=1
@@ -8451,9 +8397,10 @@ function preparePhotoDraft(d,form=""){
     if(layout==="vinayaka")it.clearance=vinClearance(it)
     it.invoiceAmounts=billSplit(it)
   })
+  if(layout==="vinayaka")d.items=d.items.filter(it=>!nonStock(it));
   if(layout==="sg"||layout==="vinayaka"){
     d.notes??=[]
-    d.notes.push("Enter missing batch and expiry details from the product before adding it to stock.")
+    d.notes.push("Batch and expiry can be added later. Only printed products will be received.")
   }
   return d
 }
@@ -8579,8 +8526,8 @@ function distParseDoc(docs) {
     // Blank fields are safer than inferred quantities, lots or tax rates.
     drafts = [{
       ...meta,
-      items: [distRow()],
-      notes: ["Could not align the columns. Rotate or retake the image, or complete the rows from the original."]
+      items: [],
+      notes: ["Could not align the columns. Try the original file."]
     }];
   }
   if (!meta.supplier) {
@@ -8761,33 +8708,8 @@ async function distReadDocument(file, cloud, turns, report, form = "") {
 }
 
 // Only a directory handle is remembered, per signed-in owner and outlet.
-async function distDirectory(key, value) {
-  if (!window.indexedDB) return null;
-  return new Promise((resolve, reject) => {
-    const req = window.indexedDB.open("atz-directory-grants", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("directories");
-    req.onerror = () => reject(req.error);
-    req.onsuccess = () => {
-      const db = req.result;
-      try {
-        const t = db.transaction("directories", value === undefined ? "readonly" : "readwrite"),
-          store = t.objectStore("directories");
-        const op = value === undefined ? store.get(key) : value === null ? store.delete(key) : store.put(value, key);
-        t.oncomplete = () => {
-          db.close();
-          resolve(op.result);
-        };
-        t.onabort = () => {
-          db.close();
-          reject(t.error);
-        };
-      } catch (err) {
-        db.close();
-        reject(err);
-      }
-    };
-  });
-}
+// Fingerprint the bytes so a renamed duplicate keeps its identity.
+// No local directory, persistent file handle or background browser tab is needed.
 async function distDigest(file) {
   const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
   return Array.from(new Uint8Array(hash), v => v.toString(16).padStart(2, "0")).join("");
@@ -8798,32 +8720,19 @@ function distFileKind(file) {
   if (/\.(png|jpe?g|webp|heic|heif)$/i.test(file.name) || /^image\/(?:png|jpeg|webp|heic|heif)$/.test(file.type)) return "photo";
   return "";
 }
-function staffBillKind(file) {
-  if (!file || /\.(pdf|tsv)$/i.test(file.name) || /^(application\/pdf|text\/tab-separated-values)$/i.test(file.type)) return "";
-  if (/\.csv$/i.test(file.name)) return "csv";
-  return distFileKind(file) === "photo" ? "photo" : "";
-}
+function staffBillKind(file){return file?distFileKind(file):""}
 function distController(key, notify, latest, staffOnly = false) {
-  const filesSeen = new Map(),
-    source = new Map();
-  let dir = null,
-    busy = false,
-    active = true,
-    revision = 0;
+  const source=new Map();
+  let busy=false,active=true;
   let state = {
     key,
     staffOnly,
     autoId: "",
     duplicates: [],
     queue: [],
-    folder: "",
     busy: false,
     progress: "",
-    message: "",
-    folderError: "",
-    last: "",
-    needsPermission: false,
-    pending: 0
+    message: ""
   };
   const emit = patch => {
     if (active) {
@@ -8854,7 +8763,7 @@ function distController(key, notify, latest, staffOnly = false) {
     try {
       const kind = staffOnly ? staffBillKind(file) : distFileKind(file);
       if (staffOnly && (!kind || cloud)) {
-        flag(file, "Choose a CSV file or a bill photo for on-device reading.");
+        flag(file, "Choose a CSV, PDF or bill photo for on-device reading.");
         return [0, 0, 1];
       }
       check(kind, "Select a CSV, TSV, PDF or bill photo.");
@@ -8880,6 +8789,10 @@ function distController(key, notify, latest, staffOnly = false) {
         conflicts = [];
       let skipped = 0;
       for (const [i, d] of records.entries()) {
+        const original=d.items.length;
+        d.items=d.items.filter(it=>!nonStock(it));
+        if(original!==d.items.length&&Number(d.printedCount)===original)d.printedCount=d.items.length;
+        check(d.items.length,"No purchase lines found. Check this file.");
         const entry = {
           ...d,
           importId: digest + "-" + i,
@@ -8974,124 +8887,7 @@ function distController(key, notify, latest, staffOnly = false) {
       message: found + " for review · " + skipped + " duplicate(s) skipped · " + failed + " unreadable"
     });
   };
-  const scan = async (auto = false) => {
-    if (!dir || !active) return;
-    try {
-      check((await dir.queryPermission({
-        mode: "read"
-      })) === "granted", "Reconnect the invoice folder to allow read access.");
-      const pending = [];
-      let count = 0,
-        remaining = 0;
-      for await (const handle of dir.values()) {
-        if (!active) return;
-        if (handle.kind !== "file" || !/\.(csv|tsv|pdf)$/i.test(handle.name) || /^([.~]|~\$)/.test(handle.name)) continue;
-        if (++count > 250) throw Error("Use a dedicated folder with at most 250 invoices. Move older exports to an archive folder.");
-        const file = await handle.getFile(),
-          stamp = file.size + "/" + file.lastModified;
-        if (!file.size || filesSeen.get(file.name) === stamp) continue;
-        if (pending.length >= 12) {
-          remaining++;
-          continue;
-        }
-        pending.push([file, stamp]);
-      }
-      await ingest(pending.map(([f]) => f), false, auto);
-      for (const [f, stamp] of pending) filesSeen.set(f.name, stamp);
-      emit({
-        last: new Date().toLocaleTimeString("en-IN", {
-          timeZone: "Asia/Kolkata",
-          hour: "2-digit",
-          minute: "2-digit",
-          second: "2-digit"
-        }),
-        pending: remaining,
-        folderError: "",
-        needsPermission: false
-      });
-    } catch (e) {
-      emit({
-        folderError: e.message || "Folder unavailable. Choose the folder again.",
-        needsPermission: true
-      });
-    }
-  };
-  const watch = () => {
-    if (active && dir && !busy && !state.needsPermission && !document.hidden) run(() => scan(true));
-  };
-  const timer = setInterval(watch, 30000);
-  window.addEventListener("focus", watch);
-  document.addEventListener("visibilitychange", watch);
-  const rev = revision;
-  if (!staffOnly) distDirectory(key).then(async d => {
-    if (!active || rev !== revision || !d) return;
-    dir = d;
-    emit({
-      folder: d.name,
-      needsPermission: true
-    });
-    if ((await d.queryPermission({
-      mode: "read"
-    })) === "granted" && active && rev === revision) {
-      emit({
-        needsPermission: false
-      });
-      watch();
-    }
-  }).catch(() => emit({
-    folderError: "Could not reopen the folder. Select it again."
-  }));
   const methods = {
-    choose: () => run(async () => {
-      if (staffOnly) return;
-      revision++;
-      const d = await window.showDirectoryPicker({
-        mode: "read",
-        id: "atz-distributor-invoices"
-      });
-      if (!active || !d) return;
-      const prev = dir;
-      if (prev && (await d.isSameEntry?.(prev))) return scan();
-      if (!confirm("Read CSV, TSV and PDF invoices in “" + d.name + "” for " + PH.shortName + "? Use a dedicated folder for this outlet. Access is read-only.")) return;
-      dir = d;
-      filesSeen.clear();
-      emit({
-        folder: d.name,
-        folderError: "",
-        needsPermission: false,
-        last: "",
-        pending: 0
-      });
-      await scan();
-      try {
-        await distDirectory(key, d);
-      } catch {
-        emit({
-          message: "Folder active for this session. Re-select it after reopening the app."
-        });
-      }
-    }),
-    scan: () => run(async () => {
-      if (state.needsPermission && dir && (await dir.requestPermission({
-        mode: "read"
-      })) !== "granted") throw Error("Read permission was declined. Use Add files instead.");
-      await scan();
-    }),
-    disconnect: () => run(async () => {
-      if (staffOnly) return;
-      revision++;
-      dir = null;
-      filesSeen.clear();
-      emit({
-        folder: "",
-        folderError: "",
-        last: "",
-        needsPermission: false,
-        pending: 0,
-        message: "Folder disconnected. Existing drafts remain for this session."
-      });
-      await distDirectory(key, null);
-    }),
     ack: () => emit({
       autoId: ""
     }),
@@ -9104,7 +8900,7 @@ function distController(key, notify, latest, staffOnly = false) {
       await importOne(file, cloud, turns, d.importId, d.form || "");
     }),
     update: (id, patch) => change(id, d => ({
-      ...d,
+      ...d, edited:true,
       verified: false,
       ...patch
     })),
@@ -9120,13 +8916,7 @@ function distController(key, notify, latest, staffOnly = false) {
     },
     close: () => {
       active = false;
-      revision++;
-      dir = null;
-      clearInterval(timer);
-      window.removeEventListener("focus", watch);
-      document.removeEventListener("visibilitychange", watch);
       source.clear();
-      filesSeen.clear();
     }
   };
   emit({
@@ -9249,7 +9039,7 @@ function PhotoGrid({
   line,
   errors
 }) {
-  const [details, show] = useState(false);
+  const [details, show] = useState(d.layout==="vardhman");
   const sg = d.layout === "sg", vin = d.layout === "vinayaka";
   const cols = sg ? [...sgBillCols, ["batch","Batch",107,"Stock batch"], ["expiry","Exp",100,"Stock expiry"]]
     : details ? [...billCols, ["hsn", "HSN", 100, "HSN"], ...(vin ? [["sourceTax","GST value",94,"Printed GST value"]] : []), ["sourceAmount","Printed",91,"Printed amount"]] : billCols;
@@ -9264,7 +9054,7 @@ function PhotoGrid({
     children: [_jsxs("div", {
       className: "dsLine",
       children: [_jsx("p", {
-        children: sg ? "PKG is 1 for every row. Amount is before GST. Enter batch and expiry from the goods for stock entry." : "Check the amber fields against the original. Scroll across for all columns."
+        children: sg ? "PKG is 1 for every row. Amount is before GST. Batch and expiry can be added later." : "Check the amber fields against the original. Scroll across for all columns."
       }), !sg && _jsx("button", {
         className: "dsLink",
         onClick: () => show(!details),
@@ -9317,9 +9107,9 @@ function PhotoGrid({
             }), cols.map(([key, title, width, label]) => {
               const numeric = !["name", "manufacturer", "batch", "expiry", "pack", "hsn"].includes(key);
               const value = key === "expiry" ? billExp(it[key]) : it[key] ?? "";
-              const required = ["name", "batch", "expiry", "mrp", "ptr", "qty", "gstRate"].includes(key);
+              const required = key==="name";
               const clearance = photoNonStock(d,it);
-              const bad = !clearance && (required && String(value).trim() === "" || key === "expiry" && !expiryDay(value) || ["mrp", "ptr", "qty"].includes(key) && Number(value) <= 0);
+              const bad=!clearance&&((required&&!norm(value))||(key==="expiry"&&supplied(value)&&!expiryDay(value)));
               const unsure = it.reviewFields?.includes(key);
               return _jsx("td", {
                 style: {
@@ -9433,6 +9223,10 @@ function DistReview({
   const compact = d.kind === "csv" && d.items.length > 1;
   const photo = d.kind === "photo";
   const partner = photo && sync.queue.find(x => billCompanion(d, x));
+  if(d.layout==="vardhman"&&photo&&!d.checkedCSV){
+    const uncertain=d.items.flatMap((x,i)=>x.reviewFields?.some(f=>["batch","hsn"].includes(f))?[i+1]:[]);
+    if(uncertain.length)warnings.push("Compare the batch and HSN on rows "+uncertain.join(", ")+". Check 0 and O carefully. A matching CSV can fill these fields.");
+  }
   const save = () => run(async () => {
     if (recorded || errors.length || !d.verified) return;
     check(sync.key === JSON.stringify([activeProfile.id, requireOutlet()]), "Outlet changed. Reopen the review.");
@@ -9442,7 +9236,7 @@ function DistReview({
       const it = {
         ...row,
         name: row.name.trim(),
-        batch: row.batch.trim(),
+        batch: String(row.batch||"").trim(),
         expiry: distExpiry(row.expiry)
       };
       delete it.reviewFields;
@@ -9450,18 +9244,18 @@ function DistReview({
       if (it.sourceAmount != null && it.sourceAmount !== "") it.sourceAmount = Number(it.sourceAmount);
       numeric.forEach(k => {
         if (photoNonStock(d,row) && k==="qty") return;
-        it[k] = Number(it[k]);
+        if(supplied(it[k]))it[k] = Number(it[k]);
       });
       return it;
     });
     const ok = await addPurchase({
       ...d,
       items,
-      supplier: d.supplier.trim(),
-      invoiceNo: d.invoiceNo.trim()
+      supplier: String(d.supplier||"").trim(),
+      invoiceNo: String(d.invoiceNo||"").trim()
     }, sync.staffOnly ? ctl.reviewedFile(d) : null);
     if (!ok) {
-      tell(sync.staffOnly ? "Purchase unconfirmed. Your draft is still here. Ask the owner to check the saved bills before retrying." : "Purchase unconfirmed. The draft is still here. Check purchase history before retrying.");
+      tell(sync.staffOnly ? "Purchase unconfirmed. Your draft is still here. Check Purchase History before retrying." : "Purchase unconfirmed. The draft is still here. Check purchase history before retrying.");
       return;
     }
     ctl.saved(d);
@@ -9500,7 +9294,7 @@ function DistReview({
         }), ". Stock changes only after confirmation."]
       }), partner && !d.checkedCSV && _jsxs("div", {
         className: "dsCaution",
-        children: ["Matching Vardhman CSV available. Invoice, date, prices and quantities agree. ", _jsx("button", {
+        children: ["Matching Vardhman CSV available. Invoice, date, prices and quantities agree. ",printedDifferences(d,partner), _jsx("button", {
           onClick: () => {
             if (confirm("Use the matching CSV item details for this photo? This replaces draft line edits.")) update({
               items: billCompanion(d, partner),
@@ -9513,7 +9307,7 @@ function DistReview({
         children: "Items filled from the matching distributor CSV. Verify them against the photo."
       }), _jsxs("div", {
         className: "dsFields",
-        children: [field("supplier", "Supplier"), field("invoiceNo", "Invoice number"), field("date", "Invoice date", "date"), field("total", d.photoLayout ? "Printed total ₹" : "Printed total ₹ (optional)", "number"), d.photoLayout && _jsxs("label", {
+        children: [field("supplier", "Supplier"), field("invoiceNo", "Invoice number"), field("date", "Invoice date", "date"), field("total", "Printed total ₹ (optional)", "number"), d.photoLayout && _jsxs("label", {
           children: ["Bill outlet", _jsxs("select", {
             value: d.expectedOutlet || "",
             onChange: e => update({
@@ -9719,7 +9513,7 @@ function DistReview({
             onChange: e => update({
               verified: e.target.checked
             })
-          }), "I checked all ", d.items.length, " lines, batches, quantities and totals against the original for ", PH.shortName, "."]
+          }), "I checked all ", d.items.length, " lines and the available details against the original for ", PH.shortName, "."]
         }), _jsxs("div", {
           className: "dsLine",
           children: [_jsxs("strong", {
@@ -9735,6 +9529,273 @@ function DistReview({
     })]
   });
 }
+
+function driveWeb(id) {
+  return "https://drive.google.com/drive/folders/" + id;
+}
+function useDriveLedger(outlet) {
+  const [status, set] = useState(null);
+  useEffect(() => {
+    set(null);
+    return fbListen("driveSync", s => set(s && s.outlet === outlet ? s : null));
+  }, [outlet]);
+  return status?.outlet === outlet ? status : null;
+}
+// Staff get no Drive credentials or sharing rights. The owner service
+// transfers a validated queue entry into the mapped outlet folder.
+async function stageDriveFile(file, key) {
+  const user = activeProfile,
+    outlet = requireOutlet();
+  check(canImportPurchases(user) && key === JSON.stringify([user.id, outlet]), "Check the outlet.");
+  check(distFileKind(file) && file.size > 0 && file.size <= 10485760, "Drive queue accepts CSV, TSV, photos and PDFs up to 10 MB. Use Add files for immediate review up to 20 MB.");
+  const digest = await distDigest(file);
+  const data = await new Promise((ok, no) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).split(",")[1]);
+    r.onerror = () => no(Error("Could not read this file."));
+    r.readAsDataURL(file);
+  });
+  check(user === activeProfile && outlet === requireOutlet(), "Account or outlet changed.");
+  await db.ref("outlets/" + outlet + "/invoiceTransfers/" + digest).set({
+    name: file.name,
+    data,
+    by: user.id,
+    time: {".sv":"timestamp"}
+  });
+}
+
+// Server health belongs to an outlet. A missing or stale check cannot prove
+// an empty folder, even if the browser has an old "all synced" snapshot.
+function DrivePanel({
+  sync
+}) {
+  const outlet = JSON.parse(sync.key)[1],
+    staff = sync.staffOnly;
+  const ledger = useDriveLedger(outlet);
+  const [note, tell] = useState(""),
+    [busy, setBusy] = useState(false),
+    [now, tick] = useState(Date.now()),
+    upload = useRef();
+  useEffect(() => {
+    const timer = setInterval(() => tick(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
+  // Folder links come from the authenticated outlet service. Older releases
+  // must never direct a new deployment back to another owner's folders.
+  const folder = /^[A-Za-z0-9_-]{10,}$/.test(ledger?.folderId || "") ? driveWeb(ledger.folderId) : "";
+  const live = ledger?.checkedAt > now - 15 * 60000 && !ledger?.error;
+  const rows = list(ledger?.files),
+    waiting = rows.filter(r => r.status !== "synced"),
+    issues = waiting.filter(r => r.status === "review");
+  const requested = ledger?.requestedAt > (ledger?.checkedAt || 0);
+  const pending = sync.busy || busy;
+  const summary = busy ? "Sending…" : !live ? ledger ? "Check connection" : "Waiting for service" : requested ? "Sync requested" : waiting.length ? waiting.length + " pending" : rows.length ? "All synced" : "Folder empty";
+  const work = async task => {
+    if (busy) return;
+    setBusy(true);
+    tell("");
+    try {
+      await task();
+    } catch (e) {
+      tell(e.message || "Sync failed. Please retry.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Ask for a fresh server scan. Never tell staff that a queued request
+  // already changed inventory. Only a completed server check can do that.
+  const request = async () => {
+    check(requireOutlet() === outlet && sync.key === JSON.stringify([activeProfile.id, outlet]), "Account or outlet changed.");
+    await db.ref("outlets/" + outlet + "/driveSync/requestedAt").set({
+      ".sv": "timestamp"
+    });
+  };
+  const scan = () => work(async () => {
+    await request();
+    tell("Results refresh after the next background check.");
+  });
+  const send = e => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    work(async () => {
+      let n = 0;
+      for (const file of files) {
+        try {
+          await stageDriveFile(file, sync.key);
+          n++;
+        } catch (err) {
+          throw Error(n + " of " + files.length + " queued. " + file.name + " · " + err.message);
+        }
+      }
+      await request();
+      tell(n + " file(s) sent for verification. Stock updates after the checks pass.");
+    });
+  };
+  return /*#__PURE__*/_jsxs("div", {
+    className: "dsWatch",
+    style: {
+      minWidth: 0,
+      overflowWrap: "anywhere"
+    },
+    children: [/*#__PURE__*/_jsxs("div", {
+      className: "dsLine",
+      children: [/*#__PURE__*/_jsxs("h4", {
+        children: [/*#__PURE__*/_jsx(DistIcon, {
+          icon: "folder"
+        }), " Google Drive"]
+      }), /*#__PURE__*/_jsx("span", {
+        role: "status",
+        className: "dsBadge " + (live && !waiting.length && !requested ? "on" : ""),
+        children: summary
+      })]
+    }), /*#__PURE__*/_jsxs("p", {
+      children: [OUTLETS[outlet].shortName, " \xB7 ", ledger?.checkedAt ? rows.length - waiting.length + " of " + rows.length + " synced · " + issues.length + " for review" : "Use Add files to review and submit bills while cloud sync is unavailable."]
+    }), !!ledger?.checkedAt && /*#__PURE__*/_jsxs("div", {
+      className: "dsNote",
+      children: ["Last check \xB7 ", fDT(new Date(ledger.checkedAt).toISOString())]
+    }), /*#__PURE__*/_jsxs("div", {
+      className: "dsActions",
+      children: [!staff && folder && /*#__PURE__*/_jsx("a", {
+        href: folder,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        children: "Open folder \u2197"
+      }), ledger && /*#__PURE__*/_jsx("button", {
+        className: "dsPrimary",
+        disabled: pending || live && requested,
+        onClick: scan,
+        children: "Sync now"
+      }), live && /*#__PURE__*/_jsxs(_Fragment, {
+        children: [/*#__PURE__*/_jsx("button", {
+          disabled: pending,
+          onClick: () => upload.current.click(),
+          children: "Send to Drive"
+        }), /*#__PURE__*/_jsx("input", {
+          type: "file",
+          hidden: true,
+          ref: upload,
+          multiple: true,
+          "aria-label": "Queue invoices for Google Drive",
+          accept: ".csv,.tsv,.pdf,.jpg,.jpeg,.png,.heic,.heif,.webp",
+          onChange: send
+        })]
+      })]
+    }), live && /*#__PURE__*/_jsx("p", {
+      className: "dsNote",
+      children: "Send up to 10 MB per file. The cloud service scans every five minutes. Source checks can take longer. Verified bills post automatically."
+    }), (note || ledger?.error) && /*#__PURE__*/_jsx("p", {
+      className: "dsCaution",
+      role: "status",
+      children: ledger?.error || note
+    }), !staff && waiting.length > 0 && /*#__PURE__*/_jsxs("details", {
+      open: issues.length > 0,
+      children: [/*#__PURE__*/_jsxs("summary", {
+        children: [issues.length ? "Owner attention" : "Waiting for verification", " \xB7 ", waiting.length]
+      }), /*#__PURE__*/_jsx("div", {
+        style: {
+          maxHeight: 240,
+          overflow: "auto"
+        },
+        children: waiting.map((r, i) => /*#__PURE__*/_jsxs("div", {
+          style: {
+            padding: "10px 0",
+            borderBottom: "1px solid #c8ded6"
+          },
+          children: [/*#__PURE__*/_jsx("b", {
+            children: r.name
+          }), /*#__PURE__*/_jsx("div", {
+            children: r.message
+          }), /*#__PURE__*/_jsx("a", {
+            target: "_blank",
+            rel: "noopener noreferrer",
+            href: /^[\w-]+$/.test(r.id || "") ? "https://drive.google.com/open?id=" + r.id : folder,
+            children: "Review in Drive \u2197"
+          })]
+        }, i))
+      }), /*#__PURE__*/_jsx("p", {
+        className: "dsNote",
+        children: "To remove an unrelated file, choose Move to trash in Drive. Existing purchase records remain unchanged."
+      })]
+    })]
+  });
+}
+
+function StaffHistory({
+  purch
+}) {
+  const invoices = purch.filter(p => p.addedBy === activeProfile?.id).sort((a, b) => (b.entryDate || "").localeCompare(a.entryDate || ""));
+  return /*#__PURE__*/_jsxs("section", {
+    style: {
+      marginTop: 18
+    },
+    children: [/*#__PURE__*/_jsxs("h4", {
+      children: ["Purchase History \xB7 My submissions (", invoices.length, ")"]
+    }), /*#__PURE__*/_jsx("div", {
+      style: {
+        maxHeight: 350,
+        overflow: "auto"
+      },
+      children: invoices.map(p => /*#__PURE__*/_jsxs("details", {
+        style: {
+          padding: "10px 0",
+          borderBottom: "1px solid #ddd"
+        },
+        children: [/*#__PURE__*/_jsxs("summary", {
+          children: [[p.supplier, p.invoiceNo || p.sourceFile, p.date || dayIST(p.entryDate)].filter(Boolean).join(" · "), " \xB7 \u20B9", f2(p.netAmount)]
+        }), list(p.items).map((r, i) => /*#__PURE__*/_jsxs("div", {
+          children: [r.name, " \xB7 ", r.qty ?? "—", " ", r.freeQty ? " + " + r.freeQty + " free" : "", " \xB7 \u20B9", f2(r.amount)]
+        }, i))]
+      }, p.id))
+    })]
+  });
+}
+function OwnerDriveNotice({
+  outlet,
+  sync,
+  visit
+}) {
+  const status = useDriveLedger(outlet);
+  const rows = list(status?.files);
+  const count = rows.filter(r => r.status === "review").length;
+  if (!count && !status?.error) return null;
+  return /*#__PURE__*/_jsxs("div", {
+    role: "alert",
+    style: {
+      background: "#fff3d2",
+      color: "#673f0a",
+      padding: "8px 18px",
+      fontSize: 13
+    },
+    children: [status?.error || "Drive · " + count + " file(s) need owner review. ", /*#__PURE__*/_jsx("button", {
+      onClick: visit,
+      style: {
+        color: "#0e6655",
+        border: 0,
+        background: "none",
+        fontWeight: 700,
+        textDecoration: "underline",
+        cursor: "pointer"
+      },
+      children: "Purchases \u2192 Distributors"
+    })]
+  });
+}
+function printedDifferences(photo, csv) {
+  if (!csv) return "";
+  const diff = [];
+  for (const [i, p] of photo.items.entries()) {
+    const c = csv.items[i],
+      fields = [];
+    if (norm(p.batch) !== norm(c.batch)) fields.push("batch");
+    if (norm(p.hsn) !== norm(c.hsn)) fields.push("HSN");
+    if (expiryDay(p.expiry) !== expiryDay(c.expiry)) fields.push("expiry");
+    if (Number(p.freeQty || 0) !== Number(c.freeQty || 0)) fields.push("free quantity");
+    if (fields.length) diff.push("row " + (i + 1) + " " + fields.join(", "));
+  }
+  return diff.length ? "Check differences on " + diff.join(" · ") + ". " : "";
+}
+
 function DistributorTab({
   sync,
   inv,
@@ -9756,8 +9817,7 @@ function DistributorTab({
     children: "Preparing the invoice inbox\u2026"
   });
   const staffOnly = !!sync.staffOnly;
-  const c = sync.methods,
-    canWatch = typeof window.showDirectoryPicker === "function";
+  const c = sync.methods;
   const chosen = sync.queue.find(d => d.importId === review),
     ready = sync.queue.filter(d => !d.error && !distExisting(purch, d)).length;
   const receive = files => {
@@ -9805,7 +9865,7 @@ function DistributorTab({
           children: [_jsx("h3", {
             children: staffOnly ? "Add purchase bills" : "Distributor invoices"
           }), _jsx("p", {
-            children: staffOnly ? "Upload a CSV or photo. Review and edit each bill before you confirm it." : "Save portal exports in one folder or read a bill from a photo."
+            children: staffOnly ? "Upload a CSV, PDF or photo. Confirm to add it directly to inventory and Purchase History." : "Import from Google Drive or review a supplier file here."
           })]
         }), _jsx("span", {
           className: "dsBadge",
@@ -9853,61 +9913,7 @@ function DistributorTab({
         })]
       }), _jsxs("div", {
         className: "dsPanels",
-        style: staffOnly ? {gridTemplateColumns:"minmax(0,1fr)"} : undefined,
-        children: [!staffOnly && _jsxs("div", {
-          className: "dsWatch",
-          children: [_jsxs("div", {
-            className: "dsLine",
-            children: [_jsxs("h4", {
-              children: [_jsx(DistIcon, {
-                icon: "folder"
-              }), " Folder sync"]
-            }), _jsx("span", {
-              className: "dsBadge " + (sync.folder && !sync.needsPermission ? "on" : ""),
-              children: sync.needsPermission ? "Paused" : sync.folder ? "Watching" : "Off"
-            })]
-          }), _jsx("p", {
-            children: sync.folder ? _jsxs(_Fragment, {
-              children: [_jsx("b", {
-                children: sync.folder
-              }), " \xB7 Read only", _jsx("br", {}), sync.needsPermission ? "Allow access to continue." : "Checks every 30 seconds while the app is visible."]
-            }) : canWatch ? "Choose a dedicated folder for this outlet. New CSV, TSV and PDF invoices appear below for review." : "This browser supports file upload. Use desktop Chrome or Edge to watch a dedicated invoice folder."
-          }), _jsxs("div", {
-            className: "dsActions",
-            children: [canWatch && !sync.folder && _jsxs("button", {
-              className: "dsPrimary",
-              disabled: sync.busy,
-              onClick: c.choose,
-              children: [_jsx(DistIcon, {
-                icon: "folder"
-              }), " Choose folder"]
-            }), sync.folder && _jsxs(_Fragment, {
-              children: [_jsxs("button", {
-                className: "dsPrimary",
-                disabled: sync.busy,
-                onClick: c.scan,
-                children: [_jsx(DistIcon, {
-                  icon: "scan"
-                }), sync.needsPermission ? "Reconnect" : "Check now"]
-              }), _jsx("button", {
-                className: "dsLink",
-                disabled: sync.busy,
-                onClick: c.disconnect,
-                children: "Disconnect"
-              })]
-            }), !canWatch && _jsx("button", {
-              onClick: () => uploads.current?.click(),
-              disabled: sync.busy,
-              children: "Select invoices"
-            })]
-          }), sync.last && _jsxs("small", {
-            children: ["Last checked ", sync.last, " IST", sync.pending ? " · " + sync.pending + " more files waiting" : ""]
-          }), sync.folderError && _jsx("div", {
-            className: "dsDanger",
-            role: "alert",
-            children: sync.folderError
-          })]
-        }), _jsxs("div", {
+        children: [_jsx(DrivePanel, {sync},sync.key), _jsxs("div", {
           className: "dsDrop " + (hover ? "hover" : ""),
           onDragOver: e => {
             e.preventDefault();
@@ -9926,7 +9932,7 @@ function DistributorTab({
                 icon: "camera"
               }), " Read a bill"]
             }), _jsxs("select", {
-              "aria-label": staffOnly ? "Photo reader" : "Photo and PDF reader",
+              "aria-label": "Photo and PDF reader",
               value: mode,
               onChange: e => setMode(e.target.value),
               children: [_jsx("option", {
@@ -9961,10 +9967,10 @@ function DistributorTab({
               onClick: () => uploads.current?.click(),
               children: [_jsx(DistIcon, {
                 icon: "upload"
-              }), staffOnly ? "Choose photo" : "Add files"]
+              }), "Add files"]
             })]
           }), _jsx("small", {
-            children: staffOnly ? "CSV or photos · Up to 20 MB per file" : "CSV, TSV, PDF or photos \xB7 Up to 20 MB per file"
+            children: "CSV, TSV, PDF or photos \xB7 Up to 20 MB per file"
           }), staffOnly && _jsx("input", {
             hidden: true, type: "file", multiple: true, accept: ".csv,text/csv",
             "aria-label": "Upload purchase CSV", ref: csvUpload, onChange: load
@@ -9979,9 +9985,9 @@ function DistributorTab({
           }), _jsx("input", {
             hidden: true,
             type: "file",
-            "aria-label": staffOnly ? "Choose bill photos" : "Add distributor invoices",
+            "aria-label": "Add distributor invoices",
             multiple: true,
-            accept: staffOnly ? "image/*" : ".csv,.tsv,.pdf,image/*",
+            accept: ".csv,.tsv,.pdf,application/pdf,image/*",
             ref: uploads,
             onChange: load
           })]
@@ -10001,7 +10007,7 @@ function DistributorTab({
       }), _jsx("p", {
         role: "status",
         className: "dsStatus",
-        children: sync.message || "Stock changes only after you confirm a purchase."
+        children: sync.message || "Review uploads before confirming. Verified Drive bills post automatically when connected."
       }), !sync.queue.length && _jsxs("div", {
         className: "dsEmpty",
         children: [_jsx(DistIcon, {
@@ -10049,8 +10055,8 @@ function DistributorTab({
         }, d.importId);
       }), _jsx("p", {
         className: "dsNote",
-        children: "Drafts stay in this tab until you close or reload it. Folder files are checked again after reopening. Portal downloads still happen on the distributor\u2019s website."
-      })]
+        children: "Direct drafts stay in this tab until you close it. Google Drive checks continue when the app is closed. Portal downloads still happen on the distributor\u2019s website."
+      }), staffOnly&&_jsx(StaffHistory,{purch})]
     })]
   });
 }
@@ -10066,7 +10072,8 @@ function PurchPage({
   bills,
   saveBills
 }) {
-  const [tab, setTab] = useState(() => sync?.queue?.length || sync?.folder ? "dist" : "csv");
+  const [tab,setTab]=useState("dist");
+  useEffect(()=>{const open=()=>setTab("dist");window.addEventListener("invoice-inbox",open);return ()=>window.removeEventListener("invoice-inbox",open)},[]);
   const [rev, setRev] = useState(null);
   const csvR = useRef(null);
   const imgR = useRef(null);
@@ -10101,122 +10108,8 @@ function PurchPage({
   const [bulkExpanded, setBulkExpanded] = useState(null);
   const [bulkAdding, setBulkAdding] = useState(false);
   const [bulkDone, setBulkDone] = useState(null);
-  function parseBulkCsv(text, fileName) {
-    const vs = distVardhmanText(text);
-    if (vs) return vs.map(x => ({
-      ...x,
-      srcType: "csv",
-      srcFile: fileName
-    }));
-    var rows = parseCSV(text);
-    if (rows.length < 2) return null;
-    var h = rows[0].map(function (x) {
-      return x.toLowerCase().trim();
-    });
-    var ix = function (n) {
-      return h.findIndex(function (x) {
-        return x.includes(n);
-      });
-    };
-    // Detect format: UUID-style (SUPPLIER, BILL NO., ITEM NAME) vs DOCUMENT-style (Invoice Id, Seller Name, Description)
-    var isUUID = ix("supplier") >= 0 && ix("bill no") >= 0 && ix("item name") >= 0;
-    var isDOC = ix("invoice id") >= 0 || ix("seller name") >= 0;
-    if (isUUID) {
-      var iSup = ix("supplier"),
-        iBill = ix("bill no"),
-        iDate = ix("date"),
-        iName = ix("item name"),
-        iPack = ix("pack"),
-        iBatch = ix("batch"),
-        iExp = ix("expiry"),
-        iQty = ix("qty"),
-        iFree = h.findIndex(function (x) {
-          return x === "f.qty";
-        }),
-        iMrp = ix("mrp"),
-        iPtr = ix("srate"),
-        iDis = ix("dis"),
-        iAmt = ix("amount"),
-        iHsn = ix("hsncode"),
-        iCgst = ix("cgst"),
-        iMfg = ix("company");
-      var sup = "",
-        inv2 = "",
-        dt = "";
-      var items = [];
-      for (var i = 1; i < rows.length; i++) {
-        var r = rows[i];
-        if (!r || r.length < 5) continue;
-        var g = function (idx) {
-          return (r[idx] || "").trim();
-        };
-        var gn = function (idx) {
-          return parseFloat(r[idx]) || 0;
-        };
-        if (!sup) sup = g(iSup);
-        if (!inv2) inv2 = g(iBill);
-        if (!dt && g(iDate)) dt = g(iDate);
-        var name = g(iName);
-        if (!name) continue;
-        var qty = gn(iQty),
-          freeQty = iFree >= 0 ? gn(iFree) : 0;
-        var mrp = gn(iMrp),
-          ptr = iPtr >= 0 ? gn(iPtr) : 0;
-        var discPct = gn(iDis),
-          gstRate = iCgst >= 0 ? gn(iCgst) * 2 : 5;
-        var amt = iAmt >= 0 ? gn(iAmt) : 0;
-        items.push({
-          name: name,
-          manufacturer: iMfg >= 0 ? g(iMfg) : "",
-          hsn: iHsn >= 0 ? g(iHsn) : "300490",
-          batch: g(iBatch),
-          expiry: g(iExp),
-          pack: iPack >= 0 ? g(iPack) : "",
-          mrp: mrp,
-          qty: qty,
-          ptr: ptr,
-          gstRate: gstRate,
-          packQty: 0,
-          discPct: discPct,
-          schemePct: 0,
-          freeQty: freeQty,
-          amount: amt || purchCalcAmt({
-            mrp: mrp,
-            ptr: ptr,
-            qty: qty,
-            discPct: discPct,
-            schemePct: 0,
-            freeQty: freeQty,
-            gstRate: gstRate
-          })
-        });
-      }
-      if (!items.length) return null;
-      return {
-        supplier: sup,
-        invoiceNo: inv2,
-        date: dt,
-        items: items,
-        srcType: "csv",
-        srcFile: fileName
-      };
-    } else if (isDOC) {
-      var p = csvToItems(rows);
-      if (p && p.items.length) return {
-        ...p,
-        srcType: "csv",
-        srcFile: fileName
-      };
-      return null;
-    }
-    // Fallback to generic csvToItems
-    var p2 = csvToItems(rows);
-    if (p2 && p2.items.length) return {
-      ...p2,
-      srcType: "csv",
-      srcFile: fileName
-    };
-    return null;
+  function parseBulkCsv(text,fileName){
+    return distCSV(text).map(d=>({...d,srcType:"csv",srcFile:fileName,items:realItems(d).map(i=>({...i,amount:valueOfLine(i,d.layout)}))}));
   }
   function handleBulkFiles(e) {
     var files = Array.from(e.target.files);
@@ -10269,7 +10162,7 @@ function PurchPage({
     if (!file) return;
     const r = new FileReader();
     r.onload = ev => {
-      if (sync && distVardhmanText(ev.target.result)) {
+      if (sync) {
         setTab("dist");
         sync.methods.add([file]);
         return;
@@ -10810,7 +10703,7 @@ function PurchPage({
           padding: 3,
           marginBottom: 16
         },
-        children: [["csv", "CSV"], ["bulkCsv", "Bulk CSV"], ["image", "Photo/PDF"], ["aiExtract", "AI Extract"], ["manual", "Manual"], ["dist", "Distributors" + (sync?.queue?.length ? " (" + sync.queue.length + ")" : "")]].map(([id, l]) => _jsx("button", {
+        children: [["csv", "CSV"], ["bulkCsv", "Bulk CSV"], ["image", "Photo/PDF"], ["manual", "Manual"], ["dist", "Distributors" + (sync?.queue?.length ? " (" + sync.queue.length + ")" : "")]].map(([id, l]) => _jsx("button", {
           onClick: () => setTab(id),
           style: {
             flex: 1,
@@ -11264,43 +11157,6 @@ function PurchPage({
             hidden: true
           })]
         })
-      }), tab === "aiExtract" && _jsxs("div", {
-        style: {
-          borderRadius: 10,
-          overflow: "hidden",
-          border: "1px solid #ddd",
-          background: "#fff"
-        },
-        children: [_jsxs("div", {
-          style: {
-            padding: "10px 14px",
-            background: "#F0FDF4",
-            borderBottom: "1px solid #ddd",
-            fontSize: 12
-          },
-          children: [_jsx("span", {
-            style: {
-              fontWeight: 700,
-              color: "#0D6B5B"
-            },
-            children: "\uD83E\uDD16 AI Data Extraction"
-          }), _jsx("span", {
-            style: {
-              color: "#888",
-              marginLeft: 8
-            },
-            children: "Upload invoice photo/PDF \u2192 get structured table \u2192 copy to manual entry"
-          })]
-        }), _jsx("iframe", {
-          src: "https://docstrange.nanonets.com/app",
-          style: {
-            width: "100%",
-            height: mob ? 500 : 650,
-            border: "none"
-          },
-          allow: "camera; clipboard-read; clipboard-write",
-          title: "Nanonets AI Extract"
-        })]
       }), tab === "manual" && _jsxs("div", {
         children: [_jsxs("div", {
           style: {
@@ -11407,8 +11263,8 @@ function PurchPage({
             children: "+ Row"
           }), _jsx("button", {
             onClick: () => {
-              if (!mf.sup || mf.items[0] && !mf.items[0].name) {
-                alert("Fill supplier and name");
+              if (!mf.items.some(x=>norm(x.name))) {
+                alert("Enter a product name");
                 return;
               }
               const items = mf.items.filter(i => i.name).map(i => ({
@@ -11613,7 +11469,7 @@ function PurchPage({
                 children: p.supplier
               }), shP("date") && _jsx("td", {
                 style: tds,
-                children: fD(p.date)
+                children: p.date?fD(p.date):"—"
               }), shP("items") && _jsx("td", {
                 style: tds,
                 children: p.items.length
@@ -11818,7 +11674,7 @@ function InvPage({
           id: mkId(),
           name,
           manufacturer: g("manufacturer") || g("mfg") || "",
-          hsn: g("hsn") || "300490",
+          hsn: g("hsn"),
           batch,
           expiry: g("expiry") || "",
           pack: g("pack") || "",
@@ -14941,7 +14797,7 @@ function UsersPage({
             children: "Page Access (check what this user can see)"
           }), _jsx("p", {
             style: {fontSize:12, color:"#475569", marginBottom:10},
-            children: "All staff can upload CSV or photo purchase bills and edit drafts before confirmation at their assigned outlets."
+            children: "Staff can confirm CSV, PDF and photo purchases directly at their assigned outlets."
           }), _jsxs("div", {
             style: {
               display: "flex",
@@ -27112,7 +26968,7 @@ function App() {
           },
           children: isO ? "👑" : "👤"
         })]
-      }), _jsx(Connection, {}), "        ", _jsxs("div", {
+      }), _jsx(Connection, {}),isO&&_jsx(OwnerDriveNotice,{outlet:currentOutletId,sync:distributorSync,visit:()=>{setPage("purch");window.dispatchEvent(new CustomEvent("invoice-inbox"))}},currentOutletId), _jsxs("div", {
         style: {
           flex: 1,
           minHeight: 0,
@@ -28455,105 +28311,12 @@ function CsvPurchImportPage({
   });
 
   // Parse purchase CSVs (both UUID and DOCUMENT format)
-  function parsePurchCsv(text, fileName) {
-    const vs = distVardhmanText(text);
-    if (vs) {
-      if (vs.length !== 1) {
-        alert("Use Distributors to review the invoices in this file.");
-        return null;
-      }
-      return {
-        ...vs[0],
-        srcFile: fileName,
-        srcType: "dist"
-      };
-    }
-    var rows = parseCSV(text);
-    if (rows.length < 2) return null;
-    var h = rows[0].map(function (x) {
-      return x.toLowerCase().trim();
-    });
-    var ix = function (n) {
-      return h.findIndex(function (x) {
-        return x.includes(n);
-      });
-    };
-    var isUUID = ix("supplier") >= 0 && ix("bill no") >= 0 && ix("item name") >= 0;
-    if (isUUID) {
-      var iSup = ix("supplier"),
-        iBill = ix("bill no"),
-        iDate = ix("date"),
-        iName = ix("item name"),
-        iPack = ix("pack"),
-        iBatch = ix("batch"),
-        iExp = ix("expiry"),
-        iQty = ix("qty"),
-        iFree = h.findIndex(function (x) {
-          return x === "f.qty";
-        }),
-        iMrp = ix("mrp"),
-        iPtr = ix("srate"),
-        iDis = ix("dis"),
-        iAmt = ix("amount"),
-        iHsn = ix("hsncode"),
-        iCgst = ix("cgst"),
-        iMfg = ix("company");
-      var sup = "",
-        inv2 = "",
-        dt = "";
-      var items = [];
-      for (var i = 1; i < rows.length; i++) {
-        var r = rows[i];
-        if (!r || r.length < 5) continue;
-        var g = function (idx2) {
-          return (r[idx2] || "").trim();
-        };
-        var gn = function (idx2) {
-          return parseFloat(r[idx2]) || 0;
-        };
-        if (!sup) sup = g(iSup);
-        if (!inv2) inv2 = g(iBill);
-        if (!dt && g(iDate)) dt = g(iDate);
-        var name = g(iName);
-        if (!name) continue;
-        items.push({
-          name: name,
-          manufacturer: iMfg >= 0 ? g(iMfg) : "",
-          hsn: iHsn >= 0 ? g(iHsn) : "300490",
-          batch: g(iBatch),
-          expiry: g(iExp),
-          pack: iPack >= 0 ? g(iPack) : "",
-          mrp: gn(iMrp),
-          qty: gn(iQty),
-          ptr: iPtr >= 0 ? gn(iPtr) : 0,
-          gstRate: iCgst >= 0 ? gn(iCgst) * 2 : 5,
-          packQty: 0,
-          discPct: gn(iDis),
-          schemePct: 0,
-          freeQty: iFree >= 0 ? gn(iFree) : 0,
-          amount: iAmt >= 0 ? gn(iAmt) : 0
-        });
-      }
-      if (!items.length) return null;
-      return {
-        supplier: sup,
-        invoiceNo: inv2,
-        date: dt,
-        items: items,
-        srcFile: fileName,
-        srcType: "dist"
-      };
-    } else {
-      var p = csvToItems(rows);
-      if (p && p.items.length) return {
-        ...p,
-        srcFile: fileName,
-        srcType: "online"
-      };
-      return null;
-    }
+  function parsePurchCsv(text,fileName){
+    const drafts=distCSV(text);
+    check(drafts.length===1,"Use Purchase Entry for a file containing more than one invoice.");
+    const d=drafts[0];
+    return {...d,srcFile:fileName,srcType:d.layout==="udaan"?"online":"dist",items:d.items.filter(it=>!nonStock(it)).map(it=>({...it,amount:valueOfLine(it,d.layout)}))};
   }
-
   // Load sales CSV for cross-matching
   function handleSalesFile(e) {
     var file = e.target.files[0];
@@ -28660,7 +28423,7 @@ function CsvPurchImportPage({
           var parsed = parsePurchCsv(ev.target.result, file.name);
           if (parsed && parsed.items.length) results.push(parsed);
         } catch (err) {
-          console.error("Parse error:", file.name, err);
+          setParseError(file.name+" — "+err.message);
         }
         pending--;
         if (pending === 0) {
@@ -28768,114 +28531,46 @@ function CsvPurchImportPage({
       return distExisting(history, {supplier:bill.supplier, date:bill.date, items});
     }
   }
-  async function doImport() {
-    if (!csvInvoices || !csvInvoices.length) return;
-    var addedInvoices = 0,
-      skippedInvoices = 0,
-      invLinesAdded = 0,
-      invLinesUpdated = 0;
-    var newPurch = purch.slice();
-    var updInv = inv.map(function (m) {
-      return Object.assign({}, m);
-    });
-    csvInvoices.forEach(function (csvInv, invIdx) {
-      if (csvDuplicate(newPurch, csvInv, invIdx)) {
-        skippedInvoices++;
-        return;
-      }
-      var purchItems = [];
-      csvInv.items.forEach(function (it, itemIdx) {
-        var k = invIdx + "|" + itemIdx;
-        if (!addToggles[k]) return;
-        var addAmt = addQty[k] !== undefined ? addQty[k] : (it.qty || 0) + (it.freeQty || 0);
-        var rack = rackAssign[k] || it.invRack || "";
-        purchItems.push(it);
-        // Update or create inventory
-        var exIdx = -1;
-        for (var mi = 0; mi < updInv.length; mi++) {
-          if (updInv[mi].name.toLowerCase() === it.name.toLowerCase().trim() && updInv[mi].batch === (it.batch || "").trim()) {
-            exIdx = mi;
-            break;
-          }
-        }
-        if (exIdx >= 0) {
-          updInv[exIdx] = Object.assign({}, updInv[exIdx], {
-            stock: updInv[exIdx].stock + addAmt,
-            ptr: it.ptr || updInv[exIdx].ptr,
-            mrp: it.mrp || updInv[exIdx].mrp,
-            rack: rack || updInv[exIdx].rack
-          });
-          invLinesUpdated++;
-        } else {
-          var rackMatch = updInv.find(function (m) {
-            return m.name.toLowerCase() === it.name.toLowerCase().trim() && m.rack;
-          });
-          var autoRack = rack || (rackMatch ? rackMatch.rack : "");
-          var totalUnits = addAmt;
-          var paidQty = it.qty || 0;
-          var itemUnitCost = (it.ptr || 0) * (1 - (it.discPct || 0) / 100) * (1 - (it.schemePct || 0) / 100) * (1 + (it.gstRate || 0) / 100) * (totalUnits > 0 ? paidQty / totalUnits : 1);
-          updInv.push({
-            id: mkId(),
-            name: it.name,
-            manufacturer: it.manufacturer || "",
-            hsn: it.hsn || "300490",
-            batch: it.batch || "",
-            expiry: it.expiry || "",
-            pack: it.pack || "",
-            mrp: it.mrp || 0,
-            ptr: it.ptr || 0,
-            stock: totalUnits,
-            gstRate: rateOf(it.gstRate),
-            rack: autoRack,
-            packQty: it.packQty || 0,
-            distributor: csvInv.supplier,
-            purchaseBillNo: csvInv.invoiceNo || "",
-            purchaseDistributor: csvInv.supplier || "",
-            purchaseDate: csvInv.date || "",
-            purchDiscPct: it.discPct || 0,
-            purchSchemePct: it.schemePct || 0,
-            purchFreeRatio: totalUnits > 0 ? paidQty / totalUnits : 1,
-            unitCost: Math.round(itemUnitCost * 100) / 100,
-            addedFrom: "csv_purch_import",
-            uid: mkUID()
-          });
-          invLinesAdded++;
-        }
+  async function doImport(){
+    if(!csvInvoices?.length)return;
+    try{
+      const profile=activeProfile,outlet=requireOutlet();
+      check(isManager(profile),"Only owners can reconcile historical CSV files.");
+      const plans=[];
+      csvInvoices.forEach((bill,idx)=>{
+        const selections=[];
+        bill.items.forEach((it,j)=>{
+          const k=idx+"|"+j;
+          if(!addToggles[k]||nonStock(it))return;
+          check(norm(it.name),"Check the unnamed item.");
+          const q=Number(addQty[k]??((+it.qty||0)+(+it.freeQty||0)));
+          check(Number.isSafeInteger(q)&&q>=0,"Check the received quantity of "+it.name);
+          selections.push({...it,rack:rackAssign[k]||it.invRack||"",receivedQty:q});
+        });
+        if(!selections.length)return;
+        const rev={...bill,items:selections,srcType:"csv_purch_import",date:distDay(bill.date),total:selections.length===bill.items.length?bill.total:""};
+        const p=purchaseData(rev,mkId(),outlet,profile.id,new Date().toISOString());
+        p.items.forEach((it,i)=>it.receivedQty=selections[i].receivedQty);
+        plans.push({bill,idx,p,keys:p.items.map(()=>[mkId(),mkUID()])});
       });
-      if (purchItems.length > 0) {
-        var pur = {
-          id: mkId(),
-          invoiceNo: csvInv.invoiceNo || "",
-          supplier: csvInv.supplier || "",
-          date: csvInv.date || "",
-          entryDate: new Date().toISOString(),
-          items: purchItems,
-          sourceType: "csv_purch_import",
-          sourceFile: csvInv.srcFile || "",
-          netAmount: purchItems.reduce(function (s, i2) {
-            return s + (i2.amount || purchCalcAmt(i2));
-          }, 0)
-        };
-        if (csvInv.layout === "vardhman" && purchItems.length === csvInv.items.length) {
-          pur.layout = csvInv.layout;
-          pur.roundOff = distRounded(purchItems, csvInv.total);
-          pur.netAmount = (cents(pur.netAmount) + cents(pur.roundOff)) / 100;
+      check(plans.length,"Select at least one product from a purchase.");
+      let stats;
+      await transact("CSV_PURCH_IMPORT","Historical purchases",root=>{
+        check(profile===activeProfile&&isManager(profile)&&outlet===requireOutlet(),"Account or outlet changed.");
+        let next=root,addedInvoices=0,invLinesAdded=0,invLinesUpdated=0;
+        for(const {bill,idx,p,keys} of plans){
+          if(csvDuplicate(list(next.purchases),bill,idx)||distDuplicate(next.purchases,p))continue;
+          const before=list(next.inventory).length;
+          next=addPurchaseToOutlet(next,p,keys);
+          const n=list(next.inventory).length-before;
+          invLinesAdded+=n;invLinesUpdated+=p.items.length-n;addedInvoices++;
         }
-        newPurch.push(pur);
-        addedInvoices++;
-      }
-    });
-    if (addedInvoices && !(await saveChanges([["purchases", purch, newPurch, "id"], ["inventory", inv, updInv, "id"]]))) return;
-    logAudit("CSV_PURCH_IMPORT", "Bulk purchase import: " + addedInvoices + " invoices, " + invLinesAdded + " new inv items, " + invLinesUpdated + " updated, " + skippedInvoices + " skipped", user);
-    setDone({
-      addedInvoices: addedInvoices,
-      skippedInvoices: skippedInvoices,
-      invLinesAdded: invLinesAdded,
-      invLinesUpdated: invLinesUpdated
-    });
-    setCsvInvoices(null);
+        stats={addedInvoices,skippedInvoices:plans.length-addedInvoices,invLinesAdded,invLinesUpdated};
+        return next;
+      });
+      setDone(stats);setCsvInvoices(null);
+    }catch(e){warnWrite(e)}
   }
-
   // Stats
   var totalItems = csvInvoices ? csvInvoices.reduce(function (s, inv2) {
     return s + inv2.items.length;
