@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>A to Z Pharmacy v3.2.3</title>
+<title>A to Z Pharmacy v3.2.5</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💊</text></svg>">
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
 
@@ -192,7 +192,7 @@ button,input,select{font:inherit}
  .checkout .bill-scan img{width:100%}
 }
 </style>
-<meta name="app-version" content="3.2.3">
+<meta name="app-version" content="3.2.5">
 <meta name="photo-bill-reader" content="5">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 </head><body><div id="root"><div style="padding:45px;font:16px sans-serif">Opening A to Z Pharmacy…</div></div>
@@ -1287,7 +1287,7 @@ const maySee = (u, p) => p === "purch" ? canImportPurchases(u) :
 function requireOutlet() {
   const u = activeProfile,
     k = getCurrentOutlet();
-  check(auth?.currentUser?.uid && auth.currentUser.uid === u?.id && Date.now() - u.loginTs < 86400000, "Session expired. Sign in again.");
+  check(auth?.currentUser?.uid && auth.currentUser.uid === u?.id && !u.disabled, "Sign in to an authorised account first.");
   check(Object.hasOwn(OUTLETS, k) && (isManager(u) || u.outlets?.includes(k)), "This outlet is not assigned to the signed-in account.");
   return k;
 }
@@ -6254,7 +6254,7 @@ function Login({
         setLoading(false);
         return;
       }
-      await auth.setPersistence(firebase.auth.Auth.Persistence.SESSION);
+      await enablePersistentAuth();
       await auth.signInWithCustomToken(data.token);
       const isOwner = data.role === "owner";
       const profile = data.profile || {};
@@ -6542,7 +6542,7 @@ function Login({
           fontSize: 13,
           color: "#475569"
         },
-        children: "Authorised staff only \xB7 v3.2.3"
+        children: "Authorised staff only \xB7 v3.2.5"
       })]
     })
   });
@@ -26955,6 +26955,67 @@ function CreditSalesPage({
   });
 }
 
+// Persistent Firebase authentication. Never persist OTPs, tokens, or permissions here.
+let persistentAuthPromise;
+function enablePersistentAuth() {
+  if (!persistentAuthPromise) {
+    persistentAuthPromise = auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(error => {
+      persistentAuthPromise = null;
+      throw error;
+    });
+  }
+  return persistentAuthPromise;
+}
+const sessionHintKey = "atz-session-display-v1";
+function readSessionHint(uid) {
+  for (const [storage, key] of [[localStorage, sessionHintKey], [sessionStorage, "atz-session-3"]]) {
+    try {
+      const hint = JSON.parse(storage.getItem(key) || "null");
+      if (hint?.id === uid) return { name: typeof hint.name === "string" ? hint.name : "" };
+    } catch {}
+  }
+  return {};
+}
+function saveSessionHint(u) {
+  try { localStorage.setItem(sessionHintKey, JSON.stringify({ id: u.id, name: u.name })); } catch {}
+  try { sessionStorage.removeItem("atz-session-3"); } catch {}
+}
+function clearSessionHint() {
+  try { localStorage.removeItem(sessionHintKey); } catch {}
+  try { sessionStorage.removeItem("atz-session-3"); } catch {}
+}
+function sessionDeadline(promise, ms = 12000) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Error("Session verification timed out.")), ms);
+  })]).finally(() => clearTimeout(timer));
+}
+function sessionDenied(message) {
+  return Object.assign(Error(message), { sessionDenied: true });
+}
+function invalidFirebaseSession(error) {
+  return ["auth/user-disabled", "auth/user-token-expired", "auth/invalid-user-token", "auth/user-not-found"].includes(error?.code);
+}
+async function verifiedSessionProfile(fbUser) {
+  const token = await sessionDeadline(fbUser.getIdTokenResult());
+  const role = token.claims.role;
+  const ownerEmail = OWNER_EMAILS.find(email => email.replaceAll(".", "_").replace("@", "__") === fbUser.uid);
+  const hint = readSessionHint(fbUser.uid);
+  if (role && role !== "owner" && role !== "staff") throw sessionDenied("Account role is no longer authorised.");
+  if (role === "owner" || (!role && ownerEmail)) {
+    const email = ownerEmail || fbUser.email || "";
+    return { id: fbUser.uid, name: hint.name || fbUser.displayName || email || "Owner", email, role: "owner", pages: null, outlets: null };
+  }
+  const profile = (await sessionDeadline(db.ref("userProfiles/" + fbUser.uid).once("value"))).val();
+  if (!profile || profile.disabled || !Array.isArray(profile.pages) || !Array.isArray(profile.outlets)) {
+    throw sessionDenied("Staff access is inactive. Contact the owner.");
+  }
+  const outlets = profile.outlets.filter(k => Object.hasOwn(OUTLETS, k));
+  if (!outlets.length) throw sessionDenied("No outlet assigned. Contact the owner.");
+  const email = profile.email || fbUser.email || "";
+  return { id: fbUser.uid, name: profile.name || hint.name || fbUser.displayName || email || "Staff", email, role: "staff", pages: profile.pages, outlets };
+}
+
 // MAIN APP
 // ══════════════════════════════════════════════
 function App() {
@@ -26971,6 +27032,9 @@ function App() {
   const [viewBill, setViewBill] = useState(null);
   const [billFromHist, setBillFromHist] = useState(false);
   const [loginAlert, setLoginAlert] = useState(null);
+  const [sessionIssue, setSessionIssue] = useState("");
+  const refreshSession = useRef(null);
+  const logoutInProgress = useRef(false);
   const loginAlertShown = useRef(false);
   const [currentOutletId, setCurrentOutletId] = useState(getCurrentOutlet());
   const mob = useM();
@@ -26978,16 +27042,24 @@ function App() {
   const distributorSync = useDistributorQueue(user, currentOutletId, purch);
   const activate = u => {
     const valid = Object.keys(OUTLETS).filter(k => isManager(u) || u.outlets?.includes(k));
-    if (!valid.length) {
-      auth.signOut();
-      alert("No outlet assigned. Contact the owner.");
-      return;
-    }
+    if (!valid.length) throw sessionDenied("No outlet assigned. Contact the owner.");
     const selected = valid.includes(getCurrentOutlet()) ? getCurrentOutlet() : valid[0];
+    const sameAccount = activeProfile?.id === u.id;
+    const outletChanged = selected !== getCurrentOutlet();
+    if (sameAccount && !outletChanged && same(activeProfile, u)) return;
+    if (!sameAccount || outletChanged) {
+      setInv([]);
+      setBills([]);
+      setPurch([]);
+      setSessions([]);
+      setViewBill(null);
+      setLoginAlert(null);
+    }
     setCurrentOutlet(selected);
     setCurrentOutletId(selected);
     activeProfile = u;
-    setPage(maySee(u, "dash") ? "dash" : ALL_PAGES.find(p => maySee(u, p.id))?.id || "unassigned");
+    const firstPage = maySee(u, "dash") ? "dash" : ALL_PAGES.find(p => maySee(u, p.id))?.id || "unassigned";
+    setPage(previous => sameAccount && maySee(u, previous) ? previous : firstPage);
     setUser(u);
   };
   const switchOutlet = outletId => {
@@ -27006,58 +27078,87 @@ function App() {
       setLoading(false);
       return;
     }
-    const sub = auth.onAuthStateChanged(async fbUser => {
+    // Migrate a signed-in session from SESSION to LOCAL when the update loads.
+    enablePersistentAuth().catch(() => console.warn("Persistent sign-in storage is unavailable on this device."));
+    let closed = false, authReady = false, revision = 0, retryTimer;
+    const clearView = () => {
+      activeProfile = null;
+      setInv([]);
+      setBills([]);
+      setPurch([]);
+      setSessions([]);
+      setUser(null);
+      setViewBill(null);
+      setLoginAlert(null);
+    };
+    const restore = async fbUser => {
+      if (closed) return;
+      // Ignore stale token events from an account already replaced.
+      if ((auth.currentUser?.uid || null) !== (fbUser?.uid || null)) return;
+      const attempt = ++revision;
+      clearTimeout(retryTimer);
+      const current = () => !closed && revision === attempt && auth.currentUser?.uid === fbUser?.uid && !logoutInProgress.current;
       if (!fbUser) {
-        activeProfile = null;
-        sessionStorage.removeItem("atz-session-3");
+        clearView();
+        clearSessionHint();
         removeDrafts();
-        setInv([]);
-        setBills([]);
-        setPurch([]);
-        setSessions([]);
-        setUser(null);
-        setViewBill(null);
-        setLoginAlert(null);
+        setSessionIssue("");
         setLoading(false);
         return;
       }
-      try {
-        let u = JSON.parse(sessionStorage.getItem("atz-session-3") || "null");
-        if (u && u.id === fbUser.uid && Date.now() - u.loginTs < 86400000) {
-          const token = await fbUser.getIdTokenResult();
-          if (token.claims.role && token.claims.role !== u.role) throw Error("Role changed");
-          if (isManager(u)) {
-            const verifiedEmail = OWNER_EMAILS.find(email => email.replaceAll(".", "_").replace("@", "__") === fbUser.uid);
-            if (token.claims.role !== "owner" && (!verifiedEmail || verifiedEmail !== norm(u.email))) throw Error("Owner role not verified");
-          } else {
-            const profile = (await db.ref("userProfiles/" + fbUser.uid).once("value")).val();
-            if (!profile || profile.disabled || !Array.isArray(profile.pages) || !Array.isArray(profile.outlets)) throw Error("Sign in to verify the staff profile");
-            u = {
-              ...u,
-              role: "staff",
-              name: profile.name || u.name,
-              pages: profile.pages,
-              outlets: profile.outlets
-            };
-          }
-          if (auth.currentUser?.uid === u.id) activate(u);
-        } else if (u) await auth.signOut();
-      } catch {
-        sessionStorage.removeItem("atz-session-3");
-        await auth.signOut();
+      if (logoutInProgress.current) return;
+      if (activeProfile && activeProfile.id !== fbUser.uid) {
+        clearView();
+        clearSessionHint();
+        removeDrafts();
       }
-      setLoading(false);
-    });
-    return sub;
+      try {
+        const u = await verifiedSessionProfile(fbUser);
+        if (!current()) return;
+        activate(u);
+        saveSessionHint(u);
+        setSessionIssue("");
+      } catch (error) {
+        if (!current()) return;
+        // Expired/revoked credentials and explicit disabled/removed access must not be restored.
+        if (error.sessionDenied || invalidFirebaseSession(error)) {
+          clearView();
+          clearSessionHint();
+          removeDrafts();
+          try {
+            await auth.signOut();
+          } catch {
+            if (current()) setSessionIssue("Account access could not be verified. Contact the owner or sign out.");
+          }
+          if (error.sessionDenied) alert(error.message);
+        } else {
+          // A timeout or connection error is not evidence that the Firebase session expired.
+          // Lock on a permissions error; otherwise keep an already verified same-account view.
+          const permissionError = /permission.denied/i.test(String(error?.code || "") + " " + String(error?.message || ""));
+          if (permissionError) clearView();
+          if (!activeProfile) setSessionIssue("Checking your saved sign-in. Retry when connected.");
+          retryTimer = setTimeout(() => restore(auth.currentUser), 10000);
+        }
+      } finally {
+        if (current()) setLoading(false);
+      }
+    };
+    const retry = () => { if (authReady) return restore(auth.currentUser); };
+    const retryVisible = () => { if (document.visibilityState === "visible" && auth.currentUser) retry(); };
+    refreshSession.current = retry;
+    const sub = auth.onIdTokenChanged(fbUser => { authReady = true; return restore(fbUser); });
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retryVisible);
+    return () => {
+      closed = true;
+      revision++;
+      clearTimeout(retryTimer);
+      sub();
+      refreshSession.current = null;
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", retryVisible);
+    };
   }, []);
-  useEffect(() => {
-    if (!user) return;
-    const timer = setTimeout(() => {
-      removeDrafts();
-      auth.signOut();
-    }, Math.max(0, user.loginTs + 86400000 - Date.now()));
-    return () => clearTimeout(timer);
-  }, [user]);
 
   // Real-time listeners - sync data across all devices
   useEffect(() => {
@@ -27121,25 +27222,40 @@ function App() {
     setBillFromHist(!!hist);
   }, []);
   const login = u => {
-    const withTs = {
-      ...u,
-      loginTs: Date.now()
-    };
-    sessionStorage.setItem("atz-session-3", JSON.stringify(withTs));
-    activate(withTs);
+    if (auth.currentUser?.uid !== u.id) return;
+    // The observer reconstructs permissions from Firebase, not local storage.
+    saveSessionHint(u);
+    if (!activeProfile || activeProfile.id !== u.id) setLoading(true);
+    refreshSession.current?.();
   };
   const logout = async () => {
     if (pendingWrites) {
       alert("Please wait for the save to finish.");
       return;
     }
-    if (user) await fbSet("sessions/" + user.id, null);
-    sessionStorage.removeItem("atz-session-3");
-    removeDrafts();
-    localStorage.removeItem("atoz_session");
-    await auth.signOut();
-    setUser(null);
-    setPage("dash");
+    if (logoutInProgress.current) return;
+    logoutInProgress.current = true;
+    setLoading(true);
+    try {
+      // Presence tracking is only housekeeping; do not let a slow network prevent sign-out.
+      if (user && navigator.onLine !== false) {
+        try { await sessionDeadline(fbSet("sessions/" + user.id, null), 1200); } catch {}
+      }
+      await auth.signOut();
+      activeProfile = null;
+      clearSessionHint();
+      removeDrafts();
+      localStorage.removeItem("atoz_session");
+      setUser(null);
+      setSessionIssue("");
+      setPage("dash");
+    } catch (error) {
+      alert("Sign out could not be completed. Please try again.");
+    } finally {
+      logoutInProgress.current = false;
+      setLoading(false);
+      if (auth.currentUser) refreshSession.current?.();
+    }
   };
   const addPurchase = postPurchase,
     deletePurchase = undoPurchase;
@@ -27155,6 +27271,10 @@ function App() {
       color: "#0C2E24"
     },
     children: "Loading..."
+  });
+  if (!user && sessionIssue) return _jsxs("div", {
+    style: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", minHeight: "100vh", background: "#EFECE5", color: "#0C2E24", padding: 24, gap: 16, textAlign: "center", fontFamily: "'DM Sans',sans-serif" },
+    children: [_jsx("h2", { children: "Session verification" }), _jsx("p", { role: "status", children: sessionIssue }), _jsx("button", { onClick: () => refreshSession.current?.(), style: bts(true), children: "Retry" }), _jsx("button", { onClick: logout, style: bts(false), children: "Sign Out" })]
   });
   if (!user) return _jsx(Login, {
     onLogin: login
